@@ -542,7 +542,7 @@ const sgn = (v, d = 3) => v == null ? "—" : (v < 0 ? "− " : "+ ") + num(Math
 function viewModel() {
   const Mo = D.model;
   if (!Mo || !Mo.leagues || !Object.keys(Mo.leagues).length) return `<p class="muted">Parametri del modello non disponibili.</p>`;
-  const H = Mo.hp, a = H.ensemble_a ?? 0.6, b = 1 - a;
+  const H = Mo.hp, a = H.ensemble_a ?? 0.6, b = 1 - a, MR = H.mercato, am = MR ? MR.a : 1, V = MR && MR.verifica;
   const worked = `<p>Per ogni partita il calcolo è sempre lo stesso: cambiano solo i numeri delle due squadre e del campionato.</p>
       <div class="card"><h3><span class="step">1</span>Gol attesi delle due squadre (Dixon-Coles)</h3>
       <div class="eq">log λ = m + h + att(casa) + dif(trasferta)
@@ -558,17 +558,24 @@ P(2) = Σ P(x, y) con x &lt; y</div></div>
       <p>Un modello diverso, che guarda solo chi ha battuto chi: rating Elo aggiornati dopo ogni partita, poi la differenza di rating diventa 1/X/2 con una regressione logistica ordinata (formule più sotto).</p></div>
       <div class="card trust"><h3><span class="step">4</span>Previsione finale (ensemble)</h3>
       <div class="eq">P = ${num(a, 1)} · P(Dixon-Coles) + ${num(b, 1)} · P(Elo)</div>
-      <p class="muted">Media pesata dei due modelli, esito per esito: è la probabilità mostrata quando non ci sono quote (per esempio nella scheda Survival).</p></div>`;
+      <p class="muted">Media pesata dei due modelli, esito per esito${MR ? "" : ": è la probabilità mostrata quando non ci sono quote (per esempio nella scheda Survival)"}.</p></div>
+      ${MR ? `<div class="card trust"><h3><span class="step">5</span>Rating di mercato e previsione finale</h3>
+      <p>Ogni squadra ha un rating stimato dalle quote di chiusura delle partite <b>già giocate</b> (le ultime settimane contano di più): il rating che riproduce meglio quello che il mercato pensava di lei. Per la partita da prevedere non si usa nessuna quota.</p>
+      <div class="eq">z = h + r(casa) − r(trasferta)
+P(2) = σ(c₁ − z)   P(X) = σ(c₂ − z) − σ(c₁ − z)   P(1) = 1 − σ(c₂ − z)
+P finale = ${num(am, 1)} · P(ensemble) + ${num(1 - am, 1)} · P(rating di mercato)</div>
+      <p class="muted">È la probabilità mostrata quando non ci sono quote (per esempio nella scheda Survival). Pesi delle partite e<sup>−ξ·giorni</sup> con ξ = ${num(MR.xi, 3)} (metà peso dopo ${Math.round(Math.log(2) / (MR.xi || 1))} giorni), penalità ${num(MR.l2, 3)}; regola «mercato-v2», adottata l'8/12/2026.</p></div>` : ""}`;
   const C = Mo.markets || {}, cal = C.calib || {};
   const xi = H.xi || 0.002, half = Math.round(Math.log(2) / xi);
-  return `<p class="note">Il modello conosce solo risultati, calendario e categoria delle squadre. Non sa nulla di assenze, motivazione, coppe, allenatore o meteo: il mercato sì, ed è per questo che quando ci sono le quote il sito usa le probabilità delle quote (vedi «Dalle quote ai 181 mercati»).</p>
+  return `<p class="note">${MR ? "Il modello conosce risultati, calendario, categoria delle squadre e le quote delle partite già giocate. Di assenze, motivazione, coppe, allenatore o meteo sa solo quanto il mercato ne ha già messo nelle quote passate; per la partita da giocare non ne sa nulla: il mercato sì" : "Il modello conosce solo risultati, calendario e categoria delle squadre. Non sa nulla di assenze, motivazione, coppe, allenatore o meteo: il mercato sì"}, ed è per questo che quando ci sono le quote il sito usa le probabilità delle quote (vedi «Dalle quote ai 181 mercati»).</p>
     <h2>Cos'è, a parole</h2>
     <p>È un modello statistico (econometrico) che trasforma i risultati del passato in probabilità per le partite future: quanto è probabile l'1, l'X e il 2, e quanti gol farà ciascuna squadra. Non «indovina» un risultato: assegna una probabilità a ogni risultato possibile.</p>
     <p>È composto da tre pezzi:</p>
     <ol><li><b>Il modello dei gol (Dixon-Coles).</b> Ogni squadra ha due numeri: quanto è forte in attacco e quanto è debole in difesa. Si stimano da tutte le partite giocate, quelle recenti contano di più. Incrociando l'attacco di una squadra con la difesa dell'altra, più il vantaggio di giocare in casa, si ottengono i gol attesi di entrambe; da lì la probabilità di ogni risultato esatto e quindi di 1, X e 2.</li>
       <li><b>Il modello dei risultati (Elo).</b> Ogni squadra ha un punteggio, come negli scacchi: sale quando vince, scende quando perde, di più se batte una squadra forte o vince largo. La differenza di punteggio tra le due squadre si traduce in probabilità di 1, X e 2. Non guarda i gol fatti e subiti, solo chi ha battuto chi: per questo sbaglia in modo diverso dal primo.</li>
-      <li><b>La media dei due (ensemble).</b> La previsione finale è ${Math.round(100 * a)}% Dixon-Coles e ${Math.round(100 * b)}% Elo. Due modelli che sbagliano in modo diverso, messi insieme, sbagliano meno di ciascuno da solo.</li></ol>
-    <p>I dati sono soltanto i risultati (dal 2015, prima e seconda divisione dei 5 campionati), il calendario e chi è neopromossa. Ogni settimana tutto si ristima da capo usando solo le partite già giocate. Le regolazioni (quanto pesano le partite vecchie, i pesi della media, ecc.) sono state fissate una volta sulle stagioni 2021-24 e poi verificate su due stagioni mai usate per sceglierle.</p>
+      <li><b>La media dei due (ensemble).</b> ${Math.round(100 * a)}% Dixon-Coles e ${Math.round(100 * b)}% Elo. Due modelli che sbagliano in modo diverso, messi insieme, sbagliano meno di ciascuno da solo.</li>
+      ${MR ? `<li><b>Il rating di mercato.</b> La forza di ogni squadra letta nelle quote delle sue partite passate: contiene forma, assenze e notizie che i soli risultati non hanno. La previsione finale è ${Math.round(100 * am)}% ensemble e ${Math.round(100 * (1 - am))}% rating di mercato.</li>` : ""}</ol>
+    <p>I dati sono ${MR ? "i risultati e le quote di chiusura delle partite giocate" : "soltanto i risultati"} (dal 2015, prima e seconda divisione dei 5 campionati), il calendario e chi è neopromossa. Ogni settimana tutto si ristima da capo usando solo le partite già giocate. Le regolazioni (quanto pesano le partite vecchie, i pesi della media, ecc.) sono state fissate una volta sulle stagioni 2021-24 e poi verificate su due stagioni mai usate per sceglierle.</p>
     <p>Accanto c'è un quarto pezzo, che non è il modello ma lo usa: <b>il convertitore delle quote</b>. Quando ci sono le quote dei bookmaker, il sito parte da quelle (più informate del modello) e con lo stesso meccanismo dei gol attesi ricava le probabilità di 181 mercati: Under/Over, Goal, Multigoal, Combo, primo tempo.</p>
     <h2>Come si calcola una partita</h2>${worked}
     <h2>Come si stimano i parametri</h2>
@@ -606,9 +613,10 @@ b = ${num(cal.b, 3)}   a_X = ${sgn(cal.a_X)}   a_2 = ${sgn(cal.a_2)}</div>
     <h2>Quanto funziona</h2>
     ${Mo.backtest && Mo.backtest.length ? `<div class="scroll"><table><tr><th>Fonte</th><th class="num">Log-loss</th><th class="num">Brier</th><th class="num">RPS</th></tr>
     ${Mo.backtest.map(b => `<tr><td>${esc(b.label)}</td><td class="num">${num(b.log_loss, 4)}</td><td class="num">${num(b.brier, 3)}</td><td class="num">${num(b.rps, 3)}</td></tr>`).join("")}</table></div>
+    ${V ? `<p><b>Con il rating di mercato</b> (stesse ${esc(V.n)} partite): log-loss ${num(V.nuovo, 4)} invece di ${num(V.ensemble, 4)} dell'ensemble; mercato di chiusura ${num(V.mercato_chiusura, 4)}.</p>` : ""}
     <p class="muted">${esc(Mo.backtest[0].n)} partite delle stagioni 2024/25 e 2025/26, previste una settimana alla volta con i soli dati precedenti. Più basso = meglio. Il modello batte di molto le frequenze storiche ma resta dietro al mercato di chiusura: per questo non è una fonte di «valore» contro i bookmaker.</p>` : `<p class="muted">Risultati del backtest non disponibili.</p>`}
     <h2>Cosa non sa</h2>
-    <p>Assenze, motivazione, coppe europee, cambi di allenatore, meteo. Posta in palio, riposo e coppe sono stati provati come regressori espliciti e scartati: non miglioravano la log-loss di almeno 0,0005 sulle stagioni di calibrazione. Tiri in porta e assenze sono in prova in avanti, con regole scritte prima dei risultati.</p>`;
+    <p>Assenze, motivazione, coppe europee, cambi di allenatore, meteo${MR ? " della partita da giocare (quelli già noti alle partite passate entrano tramite le loro quote)" : ""}. Posta in palio, riposo e coppe sono stati provati come regressori espliciti e scartati: non miglioravano la log-loss di almeno 0,0005 sulle stagioni di calibrazione. Tiri in porta e assenze sono in prova in avanti, con regole scritte prima dei risultati.</p>`;
 }
 // ------------------------------------------------ strategia: spendere il meno possibile e controllare le promozioni
 function stratCfg() {

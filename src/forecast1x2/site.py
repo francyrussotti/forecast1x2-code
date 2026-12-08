@@ -410,6 +410,14 @@ def model_data(market_params: dict = None) -> dict:
         backtest = [{"label": lab, "n": int(t.n[s]), "log_loss": _f(t.log_loss[s]), "brier": _f(t.brier[s]),
                      "rps": _f(t.rps[s])} for s, lab in BACKTEST_LABELS.items() if s in t.index]
     mp = market_params or {}
+    mc = meta.get("mercato") or {}
+    if mc:   # mercato-v2: ratings from the odds of past matches, blended with the ensemble (model.predict_all)
+        hp["mercato"] = {"xi": _f(mc.get("xi")), "l2": _f(mc.get("l2")), "a": _f(mc.get("a"))}
+        check = outputs / "mercato_v2.json"
+        if check.exists():
+            v = json.loads(check.read_text()).get("verifica") or {}
+            hp["mercato"]["verifica"] = {k: _f(v.get(k)) for k in ("ensemble", "nuovo", "mercato_chiusura")}
+            hp["mercato"]["verifica"]["n"] = int(v.get("n") or 0)
     return {"hp": hp, "leagues": leagues, "backtest": backtest,
             "markets": {"rho": _f(mp.get("rho")), "nu": _f(mp.get("nu")), "share": _f(mp.get("first_half_share")),
                         "calib": mp.get("calib_1x2")}}

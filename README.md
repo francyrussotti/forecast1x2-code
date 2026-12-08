@@ -210,6 +210,8 @@ La dashboard legge solo da questi file e non rifà le stime.
 | Formula 2, passo 1 (`scripts/prova_formula2.py`): logit ordinato con differenza Elo, forza Dixon-Coles e neopromossa, combinato con l'ensemble | 0 (peso ottimale della Formula 2: 0) | scartato: da sola 0,98592 contro 0,98347; coefficienti: forza Dixon-Coles +1,40, Elo +0,02, neopromossa −0,005 |
 | Formula 2, passo 2: + posta in palio nelle ultime 10 giornate (`scripts/posta_in_palio.py`, definizioni fissate prima) | +0,00021 (peso 0,3, soglie per campionato) | scartato; verifica 2024-26 +0,00009 (IC 95% da −0,0007 a +0,0009). Effetti con il segno atteso (squadra senza niente in palio: −0,25 in casa, +0,19 per l'avversario quando gioca fuori) ma troppo rari per pesare |
 | Coppe europee e calendario fitto (Formula 2, passo 3, `scripts/coppe.py`: riposo contando le coppe, coppa nei 3 giorni prima e dopo; fixturedownload, Champions dal 2017/18, Europa League dal 2019/20) | 0 (peso ottimale 0) | scartato: 1.231 partite dopo una coppa e 695 prima; una volta nota la forza, riposo +0,003 al giorno, coppa prima +0,11 (le squadre di coppa sono le forti: nessuna fatica visibile) |
+| Rating di mercato `mercato-v1` (`scripts/prova_rating_mercato.py`, 8/12/2026): forza delle squadre dalle quote delle partite passate, griglia ξ ∈ {0,002; 0,004; 0,008}, λ ∈ {1; 5} | +0,00028 | scartato: rating quasi fermi per un anno; i migliori sul bordo della griglia (vedi `mercato-v2`) |
+| **Rating di mercato `mercato-v2`** (stesso modello, griglia ξ ∈ {0,015; 0,03; 0,045}, λ ∈ {0,003; 0,01}) | **−0,00562** | **adottato** l'8/12/2026: vedi «Rating di mercato» |
 
 ## Livelli di rischio e simulazione scommesse
 
@@ -304,6 +306,34 @@ Il registro è in `data/tips/picks_register.csv` e `slips_register.csv`. Dopo la
 **Limiti.**
 - Le probabilità sono quelle del mercato: il valore nasce solo dove il proprio bookmaker paga più del mercato. Succede soprattutto sui mercati «esotici» (Combo, Multigoal), dove il margine è più alto e le quote sono meno curate.
 - Per questi mercati non abbiamo quote storiche: si è verificato che le probabilità sono giuste, non che giocarli avrebbe reso.
+
+## Rating di mercato (regola `mercato-v2`, adottata l'8/12/2026)
+
+**Idea.** Le quote di chiusura di una partita già giocata riassumono forma, assenze e notizie meglio del solo risultato. Per ogni campionato (prima e seconda divisione insieme) si stima un rating per squadra che riproduce le probabilità senza margine delle quote delle partite passate (`src/forecast1x2/market_ratings.py`):
+
+z = casa + r_casa − r_trasferta;  P(2) = σ(c₁ − z), P(X) = σ(c₂ − z) − σ(c₁ − z), P(1) = 1 − σ(c₂ − z)
+
+con soglie per divisione, pesi exp(−ξ·giorni) e penalità L2. Per la partita prevista non si usa nessuna quota: si stima con le sole partite precedenti, quindi niente leakage. Quote: chiusura media di football-data (dal 2019/20), prima quote medie del venerdì o bet365.
+
+**Previsione finale:** 0,1 × ensemble (Dixon-Coles + Elo) + 0,9 × rating di mercato, con ξ = 0,03 (metà peso dopo 23 giorni) e λ = 0,003 (`outputs/hyperparams.json`, chiave `mercato`). Se una squadra non ha partite con quote nel periodo pesato resta l'ensemble.
+
+**Regola, fissata prima dei risultati** (docstring di `scripts/prova_rating_mercato.py`): griglia di ξ e λ e peso a scelti solo sulla calibrazione 2021-24; guadagno misurato lasciando fuori una stagione a rotazione; si tiene se migliora l'ensemble di almeno 0,0005; il 2024-26 è solo verifica.
+- `mercato-v1` (ξ ∈ {0,002; 0,004; 0,008}, λ ∈ {1; 5}): +0,00028, **scartata**. I migliori stavano sul bordo: rating quasi fermi per un anno.
+- Diagnosi sul solo 2022/23 (stagione di calibrazione, che quindi ha guidato la griglia nuova): il rating da solo migliora fino a ξ = 0,03 e peggiora con λ alto.
+- `mercato-v2` (ξ ∈ {0,015; 0,03; 0,045}, λ ∈ {0,003; 0,01}): guadagno **−0,0056** a rotazione (2021/22 −0,0054, 2022/23 −0,0021, 2023/24 −0,0096), undici volte la soglia: **adottata**.
+
+**Verifica 2024/25-2025/26** (3504 partite, non usata per decidere; `outputs/mercato_v2.json`):
+
+| Fonte | Log-loss |
+|---|---|
+| Ensemble Dixon-Coles + Elo (prima) | 0,9872 |
+| Solo rating di mercato | 0,9777 |
+| **Previsione finale nuova** | **0,9779** |
+| Mercato di chiusura | 0,9691 |
+
+Differenza −0,0093, IC 95% (bootstrap su settimane intere) da −0,0133 a −0,0050; migliora in entrambe le stagioni (2024/25 da 0,9808 a 0,9737, 2025/26 da 0,9936 a 0,9822). Il distacco dal mercato di chiusura passa da +0,018 a +0,009: la metà resta, perché le quote della partita sanno cose (formazioni, notizie dell'ultima settimana) che le quote passate non hanno.
+
+**Cosa non cambia.** Il backtest principale (`backtest_metrics.csv`), la ricalibrazione di luglio e la regola `tiri-v1` (il registro confronta sempre l'ensemble Dixon-Coles + Elo con e senza tiri) riguardano l'ensemble. I gol attesi e il risultato più probabile restano quelli del Dixon-Coles. Le schedine e i 181 mercati partono dalle quote, come prima. In `predictions.csv` ci sono anche `ens_*` (ensemble) e `mr_*` (rating di mercato).
 
 ## Diagnosi econometrica (ottobre 2026)
 

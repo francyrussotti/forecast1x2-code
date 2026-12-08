@@ -216,21 +216,29 @@ def season_rest(fixtures: pd.DataFrame, played: pd.DataFrame, now: pd.Timestamp)
     return fx[~done & (fx.kickoff_utc >= now - pd.Timedelta(hours=3))].sort_values("kickoff_utc")
 
 
-def ensemble_probs(params: Params, elo_ratings: dict, theta, a: float, home: str, away: str, promoted: set):
-    """Final forecast of one match: a x Dixon-Coles + (1 - a) x Elo, as in predict_all."""
+def ensemble_probs(params: Params, elo_ratings: dict, theta, a: float, home: str, away: str, promoted: set,
+                   mr=None, mr_a: float = None):
+    """Final forecast of one match, as in predict_all: a x Dixon-Coles + (1 - a) x Elo, then, with the market
+    ratings (market_ratings.Fitter, both teams known), mr_a x that + (1 - mr_a) x market ratings."""
     from .elo import ordlogit_probs
+    from .market_ratings import blend
     pred = predict_match(params, home, away, home in promoted, away in promoted)
     elo = ordlogit_probs(theta, [elo_ratings[home] - elo_ratings[away]])[0]
-    return a * np.array([pred["p1"], pred["px"], pred["p2"]]) + (1 - a) * elo
+    p = a * np.array([pred["p1"], pred["px"], pred["p2"]]) + (1 - a) * elo
+    if mr is not None and mr.knows(home) and mr.knows(away):
+        p = blend(p, mr.predict(home, away), mr_a)
+    return p
 
 
 def predict_all() -> None:
     from .elo import elo_current, ordlogit_probs
     from .evaluation import combine, devig_proportional, risk_level
+    from .market_ratings import Fitter, blend
 
     matches = load_matches()
     fixtures = load_fixtures()
     hyper = load_hyperparams()
+    mercato = hyper.get("mercato")   # {"xi", "l2", "a"} once mercato-v2 is adopted; None: Dixon-Coles + Elo only
     now = pd.Timestamp.now(tz="UTC")
     odds = usable_odds(load_upcoming_odds(), fixtures, now).set_index(["league", "home", "away"])
     today = now.tz_localize(None).normalize()
@@ -262,6 +270,9 @@ def predict_all() -> None:
         up = upcoming_round(fixtures[fixtures.league == div], played, now)
         top = h[(h.tier == 1) & (h.date < today)]
         elo_ratings, theta = elo_current(top, hyper["elo_k"], hyper["elo_regress"])
+        mr = None
+        if mercato:   # mercato-v2: ratings from the odds of the matches already played (before today)
+            mr = Fitter(h[h.date < today]).fit(today, mercato["xi"], mercato["l2"])
         unknown = sorted((set(up.home) | set(up.away)) - (set(params.teams) & set(elo_ratings)))
         if unknown:   # usually a name-mapping slip: never forecast an unknown team as "average"
             raise DataError(f"{name}: squadre senza dati storici nel modello: {unknown}")
@@ -276,17 +287,23 @@ def predict_all() -> None:
             pred = predict_match(params, r.home, r.away, r.home in promoted, r.away in promoted)
             dc = np.array([pred["p1"], pred["px"], pred["p2"]])
             elo = ordlogit_probs(theta, [elo_ratings[r.home] - elo_ratings[r.away]])[0]
-            p3 = hyper["ensemble_a"] * dc + (1 - hyper["ensemble_a"]) * elo   # final forecast
+            p3 = hyper["ensemble_a"] * dc + (1 - hyper["ensemble_a"]) * elo   # Dixon-Coles + Elo
+            ens = p3
+            mrp = np.full(3, np.nan)
+            if mr is not None and mr.knows(r.home) and mr.knows(r.away):
+                mrp = mr.predict(r.home, r.away)
+                p3 = blend(ens, mrp, mercato["a"])   # final forecast
             if shadow_params is not None and xg_weight == 0:   # the comparison is against the goals-only ensemble
                 sp = predict_match(shadow_params, r.home, r.away, r.home in promoted, r.away in promoted)
                 s3 = hyper["ensemble_a"] * np.array([sp["p1"], sp["px"], sp["p2"]]) + (1 - hyper["ensemble_a"]) * elo
                 shadow_rows.append({"league": div, "kickoff_utc": r.kickoff_utc, "home": r.home, "away": r.away,
-                                    "base_1": p3[0], "base_X": p3[1], "base_2": p3[2],
+                                    "base_1": ens[0], "base_X": ens[1], "base_2": ens[2],
                                     "shots_1": s3[0], "shots_X": s3[1], "shots_2": s3[2]})
             pred.update({"p1": p3[0], "px": p3[1], "p2": p3[2]})
             row = {"league": div, "round": r.round, "kickoff_utc": r.kickoff_utc, "home": r.home,
                    "away": r.away, "status": r.status, "fixture_source": r.source, **pred,
                    "dc_1": dc[0], "dc_X": dc[1], "dc_2": dc[2], "elo_1": elo[0], "elo_X": elo[1], "elo_2": elo[2],
+                   "ens_1": ens[0], "ens_X": ens[1], "ens_2": ens[2], "mr_1": mrp[0], "mr_X": mrp[1], "mr_2": mrp[2],
                    "fav": "1X2"[p3.argmax()], "risk_level": int(risk_level(p3.max()))}
             key = (div, r.home, r.away)
             if key in odds.index and odds.loc[key, ["open_h", "open_d", "open_a"]].notna().all():
@@ -302,7 +319,8 @@ def predict_all() -> None:
                 if r.home not in elo_ratings or r.away not in elo_ratings or r.home not in params.teams \
                         or r.away not in params.teams:
                     continue
-                p = ensemble_probs(params, elo_ratings, theta, hyper["ensemble_a"], r.home, r.away, promoted)
+                p = ensemble_probs(params, elo_ratings, theta, hyper["ensemble_a"], r.home, r.away, promoted,
+                                   mr, mercato["a"] if mercato else None)
                 season_rows.append({"league": div, "round": r.round, "kickoff_utc": r.kickoff_utc, "home": r.home,
                                     "away": r.away, "p1": p[0], "px": p[1], "p2": p[2]})
         top_now = set(played.home) | set(played.away)
@@ -318,7 +336,7 @@ def predict_all() -> None:
 
     cols = ["league", "round", "kickoff_utc", "home", "away", "status", "fixture_source", "p1", "px", "p2",
             "xg_home", "xg_away", "top_score", "top_score_prob", "fav", "risk_level",
-            "dc_1", "dc_X", "dc_2", "elo_1", "elo_X", "elo_2",
+            "dc_1", "dc_X", "dc_2", "elo_1", "elo_X", "elo_2", "ens_1", "ens_X", "ens_2", "mr_1", "mr_X", "mr_2",
             "open_1", "open_X", "open_2", "market_1", "market_X", "market_2", "comb_1", "comb_X", "comb_2"]
     write_csv_atomic(pd.DataFrame(rows).reindex(columns=cols), OUTPUTS / "predictions.csv")
     for div in SEASON_LEAGUES:
@@ -333,5 +351,5 @@ def predict_all() -> None:
     meta = {**update_meta, "predictions_generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "xi": hyper["xi"], "l2": hyper["l2"], "w": hyper["w"], "xg_weight": xg_weight,
             "ensemble_a": hyper["ensemble_a"], "elo_k": hyper["elo_k"], "elo_regress": hyper["elo_regress"],
-            "model": model_meta}
+            "mercato": mercato, "model": model_meta}
     write_atomic(OUTPUTS / "meta.json", json.dumps(meta, indent=2))
