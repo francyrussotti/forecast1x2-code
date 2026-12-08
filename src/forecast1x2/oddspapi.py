@@ -1,9 +1,10 @@
-"""Quote di Planetwin365, Sisal/Snai e Bet365 da OddsPapi (API v4, piano gratuito), confrontate con le quote giuste.
+"""Quote di Planetwin365 e (dal 18/11/2026, solo prime divisioni) Bet365 da OddsPapi (API v4, piano gratuito), confrontate con le quote giuste.
 
 Facoltativo: senza chiave (variabile ODDSPAPI_API_KEY o file KEY_FILE, fuori dal progetto) non fa nulla.
 Pochi request:
   - al primo uso e ogni 30 giorni, 3 request di riferimento (bookmaker, campionati, codici dei mercati) in REFERENCE;
-  - poi, al massimo ogni MIN_INTERVAL, 2 request per bookmaker (/odds-by-tournaments accetta un solo bookmaker
+  - poi, quando serve (odds_due: 24 e 3 ore prima delle partite, almeno MIN_GAP tra due scarichi, spesa del mese
+    al passo dei giorni), 2 request per ogni bookmaker in ACTIVE (/odds-by-tournaments accetta un solo bookmaker
     e al massimo 5 campionati), più 1 per i nomi delle squadre solo quando compare una squadra nuova.
 Il contatore mensile in STATE si ferma a MONTHLY_CAP (il piano gratuito dichiara 250 al mese).
 
@@ -28,14 +29,25 @@ BASE_URL = "https://api.oddspapi.io/v4"
 # Lottomatica = Betflag, Snai = Sisal = PokerStars; so these three cover the main different price lists.
 BOOKMAKERS = {"planetwin365.it": "Planetwin365", "sisal.it": "Sisal/Snai", "bet365.it": "Bet365"}
 BOOKMAKER = "planetwin365.it"   # the first one: kept for old callers
-BOOKMAKER_NAME = "Planetwin365, Sisal/Snai e Bet365"
+BOOKMAKER_NAME = "Planetwin365"
+# scaricati davvero: solo il bookmaker su cui l'utente gioca (dal 16/11/2026). Con 2 request a scarico invece di 6
+# il budget del mese basta per scaricare 24 e 3 ore prima delle partite invece di una volta al giorno.
+ACTIVE = ["planetwin365.it", "bet365.it"]
+# bet365 (dal 18/11/2026): con Planetwin365 è la coppia di conti che costa meno (README, «Costo dei bookmaker»);
+# serve alla schedina della settimana, quindi solo i 5 campionati principali: 1 request a scarico invece di 2.
+TOP_ONLY = {"bet365.it"}
+TOP_LEAGUES = ["I1", "E0", "SP1", "D1", "F1"]
 SOCCER = 10
 KEY_ENV = "ODDSPAPI_API_KEY"
 KEY_FILE = Path.home() / ".config" / "forecast1x2" / "oddspapi_key"
 REFERENCE = ROOT / "data" / "oddspapi_reference.json"
 STATE = ROOT / "data" / "oddspapi_state.json"
 OUT = ROOT / "outputs" / "bookmaker_odds.csv"
-MIN_INTERVAL = pd.Timedelta(hours=23)   # 3 bookmakers x 2 requests a day ≈ 180 a month, under MONTHLY_CAP
+FETCH_BEFORE = [pd.Timedelta(hours=24), pd.Timedelta(hours=3)]   # scarichi rispetto al calcio d'inizio
+MIN_GAP = pd.Timedelta(hours=3)   # simulazione sulla stagione 2026/27 (5 campionati): quote vecchie in media 1,7 ore
+                                  # al calcio d'inizio (2,7 al 90%), contro 10,7 (20,2) con uno scarico al giorno;
+                                  # al massimo 162 request in un mese
+PACE_SLACK = 3                    # scarichi di anticipo concessi sul passo del mese
 MONTHLY_CAP = 200
 HORIZON = pd.Timedelta(days=7)
 REFERENCE_MAX_AGE = pd.Timedelta(days=30)
@@ -253,9 +265,31 @@ def match_fixtures(ours: pd.DataFrame, fixtures: list, tournaments: dict) -> lis
 
 # ------------------------------------------------------------------ update
 
+def odds_due(now: pd.Timestamp, last, kickoffs: pd.Series, used: int, cost: int) -> str:
+    """Why to download now ('' = not now): a FETCH_BEFORE point of an upcoming match has passed since the last
+    download, at least MIN_GAP has passed, and the month's spending stays on pace (cap x fraction of the month)."""
+    k = pd.to_datetime(kickoffs, utc=True)
+    k = k[(k > now) & (k <= now + HORIZON)]
+    if k.empty:
+        return ""
+    frac = (now.day - 1 + now.hour / 24) / now.days_in_month
+    if used + cost > MONTHLY_CAP * frac + PACE_SLACK * cost:
+        return ""
+    if last is None:
+        return "primo scarico"
+    last = pd.Timestamp(last)
+    if now - last < MIN_GAP:
+        return ""
+    pts = pd.concat([k - b for b in FETCH_BEFORE])
+    passed = pts[(pts > last) & (pts <= now)]
+    if passed.empty:
+        return ""
+    return f"punto di scarico delle {passed.max():%d/%m %H:%M} UTC"
+
+
 def update_bookmaker_odds(now: pd.Timestamp = None, get=requests.get, fair_path: Path = None,
                           state_path: Path = STATE, reference_path: Path = REFERENCE, out: Path = OUT,
-                          sleep=time.sleep, force: bool = False) -> list:
+                          sleep=time.sleep, force: bool = False, books: list = None) -> list:
     """Download the BOOKMAKERS odds for the upcoming matches in outputs/fair_odds.csv. Returns warnings."""
     from .markets import FAIR_ODDS_OUT
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
@@ -265,14 +299,19 @@ def update_bookmaker_odds(now: pd.Timestamp = None, get=requests.get, fair_path:
         return []
     state = load_json(state_path, {})
     last = state.get("last_fetch")
-    if not force and last and now - pd.Timestamp(last) < MIN_INTERVAL:
-        print(f"quote {BOOKMAKER_NAME}: ultimo download {last}, il prossimo almeno {MIN_INTERVAL} dopo")
-        return []
+    wanted = list(books or ACTIVE)
     fair_path = fair_path or FAIR_ODDS_OUT
     ours = pd.read_csv(fair_path) if fair_path.exists() else pd.DataFrame()
     if ours.empty:
         return []
     ours["kickoff_utc"] = pd.to_datetime(ours.kickoff_utc, utc=True)
+    used = state.get("requests", 0) if state.get("month") == now.strftime("%Y-%m") else 0
+    cost = sum(1 if b in TOP_ONLY else 2 for b in wanted)
+    reason = "forzato" if force else odds_due(now, last, ours.kickoff_utc, used, cost)
+    if not reason:
+        print(f"quote {BOOKMAKER_NAME}: non serve ora (ultimo scarico {last}, richieste del mese {used}/{MONTHLY_CAP})")
+        return []
+    print(f"quote {BOOKMAKER_NAME}: scarico ({reason})")
     client = Client(key, state, now, get, sleep)
     warnings, raw = [], {}
     try:
@@ -281,10 +320,12 @@ def update_bookmaker_odds(now: pd.Timestamp = None, get=requests.get, fair_path:
             ref = refresh_reference(client, now, reference_path, ref)
         if not ref["tournaments"]:
             raise DataError("OddsPapi: nessuno dei nostri campionati trovato")
-        tids = [str(t) for t in ref["tournaments"].values()]
-        calls = -(-len(tids) // MAX_TOURNAMENTS_PER_CALL)
-        books = [b for b in BOOKMAKERS if b not in ref.get("missing_bookmakers", [])]
+        all_tids = [str(t) for t in ref["tournaments"].values()]
+        top_tids = [str(t) for d, t in ref["tournaments"].items() if d in TOP_LEAGUES]
+        books = [b for b in wanted if b not in ref.get("missing_bookmakers", [])]
         for book in books:
+            tids = top_tids if book in TOP_ONLY else all_tids
+            calls = -(-len(tids) // MAX_TOURNAMENTS_PER_CALL)
             if state["requests"] + calls + 1 > MONTHLY_CAP:   # never half a bookmaker; 1 kept for team names
                 warnings.append(f"OddsPapi: richieste del mese quasi finite, saltato {BOOKMAKERS[book]}")
                 continue
@@ -326,8 +367,9 @@ def update_bookmaker_odds(now: pd.Timestamp = None, get=requests.get, fair_path:
           + f" (su {len(ours)} nostre); richieste questo mese: {state['requests']}/{MONTHLY_CAP}")
     if ref.get("missing_tournaments"):
         warnings.append(f"OddsPapi: campionati non trovati: {', '.join(ref['missing_tournaments'])}")
-    if ref.get("missing_bookmakers"):
-        warnings.append(f"OddsPapi: bookmaker non disponibili: {', '.join(ref['missing_bookmakers'])}")
+    missing = [b for b in ref.get("missing_bookmakers", []) if b in wanted]
+    if missing:
+        warnings.append(f"OddsPapi: bookmaker non disponibili: {', '.join(missing)}")
     return warnings
 
 

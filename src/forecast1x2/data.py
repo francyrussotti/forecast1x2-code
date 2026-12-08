@@ -362,6 +362,16 @@ def update_data(force: bool = False) -> None:
         warnings += update_register(matches)
     except (DataError, ValueError, KeyError) as e:
         warnings.append(f"registro consigli non aggiornato ({e})")
+    from .apify_odds import update_market_odds   # local import: apify_odds imports this module
+    try:   # today's market odds from Apify (needs APIFY_TOKEN): optional, never blocks the rest
+        warnings += update_market_odds()
+    except (DataError, ValueError, KeyError, TypeError, OSError) as e:
+        warnings.append(f"quote di mercato Apify non aggiornate ({e})")
+    from .sofascore import update_sofascore   # local import
+    try:   # predicted line-ups and absences from Sofascore (needs APIFY_TOKEN): collection only, never blocks
+        warnings += update_sofascore()
+    except (DataError, ValueError, KeyError, TypeError, OSError) as e:
+        warnings.append(f"formazioni Sofascore non aggiornate ({e})")
     from .markets import update_fair_odds   # local import: markets imports this module
     try:   # fair odds of all result markets: optional, never blocks results and predictions
         warnings += update_fair_odds()

@@ -203,6 +203,27 @@ def load_hyperparams() -> dict:
     return json.loads(HYPER_PATH.read_text())
 
 
+SEASON_LEAGUES = ["I1"]   # Survival (site.survivor_data): the whole rest of the season, for the plan
+
+
+def season_rest(fixtures: pd.DataFrame, played: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """Unplayed fixtures of one league from now to the end of the season (same «played» rule as upcoming_round)."""
+    keys = set(zip(played.home, played.away))
+    fx = fixtures.copy()
+    done = pd.Series([(h, a) in keys for h, a in zip(fx.home, fx.away)], index=fx.index)
+    if "source_played" in fx:
+        done |= fx.source_played.astype(bool)
+    return fx[~done & (fx.kickoff_utc >= now - pd.Timedelta(hours=3))].sort_values("kickoff_utc")
+
+
+def ensemble_probs(params: Params, elo_ratings: dict, theta, a: float, home: str, away: str, promoted: set):
+    """Final forecast of one match: a x Dixon-Coles + (1 - a) x Elo, as in predict_all."""
+    from .elo import ordlogit_probs
+    pred = predict_match(params, home, away, home in promoted, away in promoted)
+    elo = ordlogit_probs(theta, [elo_ratings[home] - elo_ratings[away]])[0]
+    return a * np.array([pred["p1"], pred["px"], pred["p2"]]) + (1 - a) * elo
+
+
 def predict_all() -> None:
     from .elo import elo_current, ordlogit_probs
     from .evaluation import combine, devig_proportional, risk_level
@@ -220,11 +241,22 @@ def predict_all() -> None:
         print("xG non disponibili: previsioni sui soli gol (ensemble senza xG)")
     OUTPUTS.mkdir(exist_ok=True)
 
-    rows, ratings, model_meta = [], [], {}
+    rows, ratings, model_meta, shadow_rows, season_rows = [], [], {}, [], []
+    try:   # forward test of the shots rule (shadow.py): never blocks the real forecasts
+        from .shadow import SHOT_WEIGHT, with_shot_xg
+        shot_matches = with_shot_xg(matches)
+    except Exception as e:   # noqa: BLE001
+        print(f"controllo tiri: dati non disponibili ({e})")
+        shot_matches = None
+    from .decisioni import adopted
+    use_shots = adopted("tiri-v1") and shot_matches is not None and xg_weight == 0
+    if use_shots:   # tiri-v1 adottata dal controllo in avanti: i tiri fanno da xG, con il peso congelato
+        from .shadow import SHOT_WEIGHT
+        print(f"regola tiri-v1 adottata: tiri come xG, peso {SHOT_WEIGHT}")
     for div, (name, *_) in LEAGUES.items():
-        h = league_history(matches, div)
+        h = league_history(shot_matches if use_shots else matches, div)
         train = h[h.date < today]
-        params = fit(train, today, hyper["xi"], l2=hyper["l2"], xg_weight=xg_weight)
+        params = fit(train, today, hyper["xi"], l2=hyper["l2"], xg_weight=SHOT_WEIGHT if use_shots else xg_weight)
         played = h[(h.season == CURRENT_SEASON) & (h.tier == 1)]
         promoted = promoted_teams(h, CURRENT_SEASON)
         up = upcoming_round(fixtures[fixtures.league == div], played, now)
@@ -233,11 +265,24 @@ def predict_all() -> None:
         unknown = sorted((set(up.home) | set(up.away)) - (set(params.teams) & set(elo_ratings)))
         if unknown:   # usually a name-mapping slip: never forecast an unknown team as "average"
             raise DataError(f"{name}: squadre senza dati storici nel modello: {unknown}")
+        shadow_params = None
+        if shot_matches is not None and len(up) and not use_shots:   # once decided, the comparison is over
+            try:
+                hs = league_history(shot_matches, div)
+                shadow_params = fit(hs[hs.date < today], today, hyper["xi"], l2=hyper["l2"], xg_weight=SHOT_WEIGHT)
+            except Exception as e:   # noqa: BLE001
+                print(f"controllo tiri {name}: stima non riuscita ({e})")
         for r in up.itertuples():
             pred = predict_match(params, r.home, r.away, r.home in promoted, r.away in promoted)
             dc = np.array([pred["p1"], pred["px"], pred["p2"]])
             elo = ordlogit_probs(theta, [elo_ratings[r.home] - elo_ratings[r.away]])[0]
             p3 = hyper["ensemble_a"] * dc + (1 - hyper["ensemble_a"]) * elo   # final forecast
+            if shadow_params is not None and xg_weight == 0:   # the comparison is against the goals-only ensemble
+                sp = predict_match(shadow_params, r.home, r.away, r.home in promoted, r.away in promoted)
+                s3 = hyper["ensemble_a"] * np.array([sp["p1"], sp["px"], sp["p2"]]) + (1 - hyper["ensemble_a"]) * elo
+                shadow_rows.append({"league": div, "kickoff_utc": r.kickoff_utc, "home": r.home, "away": r.away,
+                                    "base_1": p3[0], "base_X": p3[1], "base_2": p3[2],
+                                    "shots_1": s3[0], "shots_X": s3[1], "shots_2": s3[2]})
             pred.update({"p1": p3[0], "px": p3[1], "p2": p3[2]})
             row = {"league": div, "round": r.round, "kickoff_utc": r.kickoff_utc, "home": r.home,
                    "away": r.away, "status": r.status, "fixture_source": r.source, **pred,
@@ -252,6 +297,14 @@ def predict_all() -> None:
                             "market_1": mk[0, 0], "market_X": mk[0, 1], "market_2": mk[0, 2],
                             "comb_1": cb[0], "comb_X": cb[1], "comb_2": cb[2]})
             rows.append(row)
+        if div in SEASON_LEAGUES:   # every remaining match with today's ratings (the further, the rougher)
+            for r in season_rest(fixtures[fixtures.league == div], played, now).itertuples():
+                if r.home not in elo_ratings or r.away not in elo_ratings or r.home not in params.teams \
+                        or r.away not in params.teams:
+                    continue
+                p = ensemble_probs(params, elo_ratings, theta, hyper["ensemble_a"], r.home, r.away, promoted)
+                season_rows.append({"league": div, "round": r.round, "kickoff_utc": r.kickoff_utc, "home": r.home,
+                                    "away": r.away, "p1": p[0], "px": p[1], "p2": p[2]})
         top_now = set(played.home) | set(played.away)
         for t, a, d in zip(params.teams, params.attack, params.defence):
             if t in top_now:
@@ -268,6 +321,13 @@ def predict_all() -> None:
             "dc_1", "dc_X", "dc_2", "elo_1", "elo_X", "elo_2",
             "open_1", "open_X", "open_2", "market_1", "market_X", "market_2", "comb_1", "comb_X", "comb_2"]
     write_csv_atomic(pd.DataFrame(rows).reindex(columns=cols), OUTPUTS / "predictions.csv")
+    for div in SEASON_LEAGUES:
+        sr = pd.DataFrame([r for r in season_rows if r["league"] == div],
+                          columns=["league", "round", "kickoff_utc", "home", "away", "p1", "px", "p2"])
+        write_csv_atomic(sr, OUTPUTS / f"stagione_{div}.csv")
+    if shadow_rows:
+        from .shadow import record
+        print(f"controllo tiri (tiri-v1): {record(shadow_rows, now)} partite aggiunte al registro")
     write_csv_atomic(pd.DataFrame(ratings), OUTPUTS / "ratings.csv")
     update_meta = json.loads((PROCESSED / "update_meta.json").read_text())
     meta = {**update_meta, "predictions_generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

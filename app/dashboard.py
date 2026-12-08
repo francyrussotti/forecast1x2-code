@@ -25,6 +25,7 @@ from forecast1x2.auto import last_update_time, load_kickoffs, next_update
 from forecast1x2.data import LEAGUES
 from forecast1x2.evaluation import SOURCES, calibration_table, outcome_index, probs, rps
 from forecast1x2 import advisor
+from forecast1x2.absences import load_starters as _load_starters
 from forecast1x2.markets import fair_odds_for, load_params
 from forecast1x2.oddspapi import BOOKMAKER_NAME, BOOKMAKERS, best_prices, value_table
 from forecast1x2.tips import RULE_FROZEN, RULE_VERSION, THRESHOLD, load_register, summary
@@ -625,11 +626,29 @@ def advice_data():
     if cal is not None:
         t = cal[cal.period.str.startswith("verifica")]
         err = {(g, m): d for g, m, d in zip(t.group, t.market, t.diff_pp)}
-    vt = value_table(up, bk, params, err)
+    vt = value_table(up, bk, params, err, best=False)   # multiples: one bookmaker per slip (advisor.best_multiple)
     if vt.empty:
         st.warning(f"Nessuna quota {BOOKMAKER_NAME} per le prossime partite.")
         return None
+    late = advisor.late_absences(up, load_starters())
+    if late:
+        vt = advisor.drop_matches(vt, late)
+        st.warning("Escluse dai consigli perché un titolare risulta assente da dopo le quote usate per le "
+                   "probabilità (la probabilità è vecchia): "
+                   + "; ".join(f"{h} – {a}: {', '.join(p)}" for (_, h, a), p in late.items()))
     return up, params, vt, bk
+
+
+@st.cache_data(ttl=600)
+def load_starters():
+    return _load_starters()
+
+
+def starters_note(league, team) -> str:
+    """Absent starters of a team (typical line-up from appearances, rule assenze-v2), as a short text."""
+    s = load_starters()
+    s = s[(s.league == league) & (s.canonical == team)]
+    return ", ".join(f"{p} ({int(g)}/{int(t)} presenze)" for p, g, t in zip(s.player, s.games, s.team_games))
 
 
 def how_we_choose():
@@ -640,7 +659,8 @@ def how_we_choose():
             "il bookmaker trattiene il 29%).\n"
             "- **Mai due giocate della stessa partita** in una multipla: il regolamento prevede per questo i mercati "
             "Combo, che vanno giocati come una sola scommessa.\n"
-            "- **Al massimo due o tre partite**: ogni partita in più moltiplica anche il margine del bookmaker.\n"
+            "- **Meglio due o tre partite**: ogni partita in più moltiplica anche il margine del bookmaker "
+            "(quadruple e cinquine ci sono, ma nello storico hanno perso il 12-16%).\n"
             "- Nel regolamento una partita rinviata o annullata vale **quota 1,00** nella multipla.")
         st.dataframe(HISTORY, hide_index=True, width="stretch")
         st.caption("Verifica 2024/25-2025/26 alle quote Bet365, 10 campionati. Nessun modo di giocare ha guadagnato in "
@@ -654,6 +674,9 @@ def slip_card(m, stake, title=None):
     for leg, when in zip(m["legs"].itertuples(), matches_label(m["legs"])):
         st.markdown(f"{when} · {ALL_LEAGUE_NAMES.get(leg.league, leg.league)}  \n{leg.home} – {leg.away}: "
                     f"**{leg.market}** @ {leg.odds:.2f} ({BOOKMAKERS.get(leg.bookmaker, leg.bookmaker)})")
+        missing = [f"{t}: {n}" for t in (leg.home, leg.away) if (n := starters_note(leg.league, t))]
+        if missing:
+            st.caption("Titolari assenti (già nelle quote): " + "; ".join(missing))
     o = advisor.expected_outcome(m["prob"], m["odds"], stake)
     st.metric("Quota totale", f"{m['odds']:.2f}", f"vince {o['win_pct']:.0f}% delle volte", delta_color="off")
     st.caption(f"Con {stake:.0f} € incassi {o['payout']:.2f} € se vince. In media, ripetendola tante volte: "
@@ -699,15 +722,46 @@ def page_slips():
         return
 
     st.subheader("Le più probabili")
-    cols = st.columns(len(SLIPS))
-    for col, (name, (k, target)) in zip(cols, SLIPS.items()):
+    items = list(SLIPS.items())
+    for row in range(0, len(items), 4):
+        cols = st.columns(4)
+        for col, (name, (k, target)) in zip(cols, items[row:row + 4]):
+            with col:
+                alts = advisor.alternative_slips(pool, k, target, advisor.PRESET_ALTERNATIVES)
+                if not alts:
+                    st.markdown(f"**{name}**")
+                    st.caption("Nessuna combinazione possibile.")
+                    continue
+                slip_card(alts[0], stake, name)
+                if k >= 4:
+                    st.caption(f"Nello storico: {'quadruple −12%' if k == 4 else 'cinquine −16%'}, doppie −4%.")
+                if len(alts) > 1:
+                    with st.expander(f"Altre {len(alts) - 1} senza partite in comune"):
+                        for i, m in enumerate(alts[1:], 2):
+                            slip_card(m, stake, f"Alternativa {i}")
+
+    st.subheader("Sistemi")
+    st.caption("Un sistema gioca tutte le multiple possibili tra le stesse partite, dividendo la puntata: "
+               "si incassa qualcosa anche sbagliandone una. Costa più delle multiple semplici a parità di vincita "
+               "massima, ma vince più spesso. Partite scelte come la tripla ≥ 3,00 e la quadrupla ≥ 5,00.")
+    cols = st.columns(len(advisor.SYSTEMS))
+    for col, (name, s) in zip(cols, advisor.best_systems(pool, stake).items()):
         with col:
-            m = advisor.best_multiple(pool, k, target)
-            if m is None:
-                st.markdown(f"**{name}**")
+            st.markdown(f"**{name}**")
+            if s is None:
                 st.caption("Nessuna combinazione possibile.")
-            else:
-                slip_card(m, stake, name)
+                continue
+            for leg, when in zip(s["legs"].itertuples(), matches_label(s["legs"])):
+                st.markdown(f"{when} · {ALL_LEAGUE_NAMES.get(leg.league, leg.league)}  \n{leg.home} – {leg.away}: "
+                            f"**{leg.market}** @ {leg.odds:.2f} ({BOOKMAKERS.get(leg.bookmaker, leg.bookmaker)})")
+                missing = [f"{t}: {n}" for t in (leg.home, leg.away) if (n := starters_note(leg.league, t))]
+                if missing:
+                    st.caption("Titolari assenti (già nelle quote): " + "; ".join(missing))
+            st.metric("Incassi qualcosa", f"{100 * s['win_prob']:.0f}%",
+                      f"in utile {100 * s['profit_prob']:.0f}% delle volte", delta_color="off")
+            st.caption(f"{s['bets']} multiple da {s['unit']:.2f} € ({stake:.0f} € in tutto). Incassi da "
+                       f"{s['min_payout']:.2f} € a {s['max_payout']:.2f} €. In media: {s['avg_result']:+.2f} € a "
+                       f"giocata ({100 * s['value']:+.1f}%).")
 
     st.subheader("Costruisci la tua")
     c1, c2, c3 = st.columns(3)
@@ -717,14 +771,15 @@ def page_slips():
     if k >= 4:
         st.warning(f"Con {k} partite il margine del bookmaker si moltiplica: nello storico le quadruple hanno reso "
                    "−12% e le cinquine −16%, contro il −4% delle doppie.")
-    slips = advisor.alternative_slips(pool, k, target, 3, "prob" if objective == "Più probabile" else "value")
+    slips = advisor.alternative_slips(pool, k, target, 5, "prob" if objective == "Più probabile" else "value")
     if not slips:
         st.caption("Nessuna combinazione raggiunge questa quota con le regole del consigliere (quota per partita "
                    "1,20-2,50): prova meno partite in più o una quota più bassa.")
-    cols = st.columns(3)
-    for i, (col, m) in enumerate(zip(cols, slips)):
-        with col:
-            slip_card(m, stake, f"Alternativa {i + 1}")
+    for row in range(0, len(slips), 3):
+        cols = st.columns(3)
+        for i, (col, m) in enumerate(zip(cols, slips[row:row + 3]), row + 1):
+            with col:
+                slip_card(m, stake, f"Alternativa {i}")
     if slips:
         st.caption("Le alternative non hanno partite in comune: si possono giocare anche tutte. «Miglior rendimento» "
                    "cerca la combinazione che perde meno in media (o guadagna, se capita), di solito con quota "

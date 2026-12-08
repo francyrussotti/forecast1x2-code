@@ -37,6 +37,19 @@ def test_record_picks_once_per_match_and_kind_before_kickoff():
     assert len(reg2) == len(reg) and reg2.odds.tolist() == reg.odds.tolist()
 
 
+def test_late_odds_only_near_kickoff_and_fresh_prices():
+    up = pd.DataFrame({"league": "I1", "home": ["A", "B"], "away": ["Ax", "Bx"],
+                       "kickoff_utc": ["2026-10-23T15:00:00Z", "2026-10-24T16:00:00Z"]})
+    bk = pd.DataFrame({"league": "I1", "home": ["A", "A", "B"], "away": ["Ax", "Ax", "Bx"],
+                       "fetched_at": ["2026-10-23T12:00:00+00:00", "2026-10-22T15:00:00+00:00",
+                                      "2026-10-23T12:00:00+00:00"]})
+    up3, bk3 = tr.late_odds(up, bk, NOW)
+    assert up3.home.tolist() == ["A"]                       # B starts in more than 4 hours
+    assert bk3.fetched_at.tolist() == ["2026-10-23T12:00:00+00:00"]   # 24h-before prices left out
+    stale = bk.iloc[[1]]
+    assert tr.late_odds(up, stale, NOW)[1].empty           # no fresh download: no second record
+
+
 def test_record_slips_once_a_day():
     reg = tr.record_slips(vt(), pd.DataFrame(columns=tr.SLIP_COLS), NOW)
     assert "Singola (quota ≥ 1,50)" not in set(reg.preset)          # no single pick with odds >= 1.50 before kickoff
@@ -97,3 +110,29 @@ def test_summary():
     s = tr.summary(reg, "kind", n_boot=50).set_index("group")
     assert s.loc["tutte", "bets"] == 2 and s.loc["tutte", "roi"] == pytest.approx(-0.25)
     assert s.loc["tutte", "clv"] == pytest.approx(-0.01) and s.loc["a", "wins"] == 1
+
+
+def test_devig_power_sums_to_one_and_shrinks_long_shots():
+    from forecast1x2.markets import devig, devig_power
+    h, d, a = np.array([1.30, 2.0]), np.array([5.5, 3.4]), np.array([11.0, 3.8])
+    pp, pd_, pa = devig_power(h, d, a)
+    assert np.allclose(pp + pd_ + pa, 1)
+    q1, _, q2 = devig(h, d, a)
+    assert pp[0] > q1[0] and pa[0] < q2[0]   # favourite up, long shot down vs the proportional method
+    assert np.isnan(devig_power(np.array([np.nan]), np.array([3.0]))[0][0])
+
+
+def test_backfill_power_fills_only_the_new_columns():
+    from forecast1x2 import tracking
+    reg = pd.DataFrame({"league": ["I1"], "kickoff_utc": ["2026-11-08T14:00:00Z"], "home": ["Como"], "away": ["Lecce"],
+                        "group": ["1X2"], "market": ["1"], "odds": [1.5], "status": ["vinta"], "profit": [0.5],
+                        "close_prob": [0.6], "clv": [-0.1], "close_prob_power": [np.nan], "clv_power": [np.nan]})
+    res = pd.DataFrame({"league": ["I1"], "date": ["2026-11-08"], "home": ["Como"], "away": ["Lecce"], "hg": [2], "ag": [0],
+                        "h1": [1], "a1": [0], "c1": [0.6], "c2": [0.15], "cover": [0.5],
+                        "c1p": [0.62], "c2p": [0.14], "coverp": [0.5]})
+    slips = pd.DataFrame(columns=tracking.SLIP_COLS)
+    params = {"rho": -0.05, "nu": 1.0, "first_half_share": 0.44}
+    p, _ = tracking.backfill_power(reg, slips, res, params)
+    assert p.close_prob.iloc[0] == 0.6 and p.clv.iloc[0] == -0.1 and p.profit.iloc[0] == 0.5   # untouched
+    assert abs(p.close_prob_power.iloc[0] - 0.62) < 0.01
+    assert abs(p.clv_power.iloc[0] - (1.5 * p.close_prob_power.iloc[0] - 1)) < 1e-4

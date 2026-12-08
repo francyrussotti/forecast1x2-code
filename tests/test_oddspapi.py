@@ -163,9 +163,8 @@ def paths(tmp_path, monkeypatch):
 
 def test_update_downloads_matches_and_counts_requests(paths):
     api = FakeApi()
-    warnings = op.update_bookmaker_odds(NOW, api, **paths)
-    assert warnings == ["OddsPapi: campionati non trovati: E1, F2, I2, SP2",
-                        "OddsPapi: bookmaker non disponibili: bet365.it, sisal.it"]
+    warnings = op.update_bookmaker_odds(NOW, api, books=["planetwin365.it"], **paths)
+    assert warnings == ["OddsPapi: campionati non trovati: E1, F2, I2, SP2"]   # only Planetwin365 is wanted
     assert [c[0] for c in api.calls] == ["/bookmakers", "/tournaments", "/markets", "/odds-by-tournaments",
                                          "/odds-by-tournaments", "/participants"]   # 6 leagues -> 2 calls of max 5
     assert all(c[1]["apiKey"] == "SECRETKEY" and len(c[1].get("tournamentIds", "").split(",")) <= 5 for c in api.calls)
@@ -178,20 +177,20 @@ def test_update_downloads_matches_and_counts_requests(paths):
     state = json.loads(paths["state_path"].read_text())
     assert state["requests"] == 6 and state["month"] == "2026-10"
 
-    api2 = FakeApi()   # 13 hours later: nothing is requested (one download a day)
-    op.update_bookmaker_odds(NOW + pd.Timedelta(hours=13), api2, **paths)
+    api2 = FakeApi()   # 1 hour later: no download point passed (first: 24 h before the 14:00 kickoff = NOW + 2 h)
+    op.update_bookmaker_odds(NOW + pd.Timedelta(hours=1), api2, books=["planetwin365.it"], **paths)
     assert api2.calls == []
-    api3 = FakeApi()   # 24 hours later: reference and team names cached, only the odds
-    op.update_bookmaker_odds(NOW + pd.Timedelta(hours=24), api3, **paths)
+    api3 = FakeApi()   # 24 h before the kickoffs passed: reference and team names cached, only the odds
+    op.update_bookmaker_odds(NOW + pd.Timedelta(hours=4), api3, books=["planetwin365.it"], **paths)
     assert [c[0] for c in api3.calls] == ["/odds-by-tournaments", "/odds-by-tournaments"]
     assert json.loads(paths["state_path"].read_text())["requests"] == 8
 
 
 def test_three_bookmakers_and_best_price(paths):
     api = FakeApi(books=tuple(op.BOOKMAKERS))
-    assert op.update_bookmaker_odds(NOW, api, **paths) == ["OddsPapi: campionati non trovati: E1, F2, I2, SP2"]
+    assert op.update_bookmaker_odds(NOW, api, books=list(op.BOOKMAKERS), **paths) == ["OddsPapi: campionati non trovati: E1, F2, I2, SP2"]
     odds_calls = [c[1]["bookmaker"] for c in api.calls if c[0] == "/odds-by-tournaments"]
-    assert odds_calls == ["planetwin365.it"] * 2 + ["sisal.it"] * 2 + ["bet365.it"] * 2   # one bookmaker per call
+    assert odds_calls == ["planetwin365.it"] * 2 + ["sisal.it"] * 2 + ["bet365.it"]   # bet365: top leagues, 1 call
     bk = pd.read_csv(paths["out"])
     assert bk.groupby("bookmaker").size().to_dict() == {"bet365.it": 10, "planetwin365.it": 10, "sisal.it": 10}
     best = op.best_prices(bk).set_index(["home", "group", "market"])
@@ -203,15 +202,17 @@ def test_three_bookmakers_and_best_price(paths):
 def test_budget_skips_whole_bookmakers(paths):
     paths["state_path"].write_text(json.dumps({"month": "2026-10", "requests": op.MONTHLY_CAP - 7}))
     api = FakeApi(books=tuple(op.BOOKMAKERS))
-    warnings = op.update_bookmaker_odds(NOW, api, **paths)   # 3 reference + 2 odds = 5; Sisal would need 2 more
-    assert "saltato Sisal/Snai" in " ".join(warnings) and "saltato Bet365" in " ".join(warnings)
+    warnings = op.update_bookmaker_odds(NOW, api, force=True, books=list(op.BOOKMAKERS), **paths)
+    # 3 reference + 2 odds = 5; Sisal would need 2 more, Bet365 (top leagues only) just 1 and still fits
+    assert "saltato Sisal/Snai" in " ".join(warnings) and "saltato Bet365" not in " ".join(warnings)
     assert json.loads(paths["state_path"].read_text())["requests"] <= op.MONTHLY_CAP
 
 
 def test_monthly_cap_and_errors_without_the_key(paths):
     paths["state_path"].write_text(json.dumps({"month": "2026-10", "requests": op.MONTHLY_CAP}))
+    assert op.update_bookmaker_odds(NOW, FakeApi(), **paths) == []   # over the month's pace: not even tried
     with pytest.raises(DataError, match="limite"):
-        op.update_bookmaker_odds(NOW, FakeApi(), **paths)
+        op.update_bookmaker_odds(NOW, FakeApi(), force=True, **paths)
     paths["state_path"].write_text(json.dumps({"month": "2026-09", "requests": op.MONTHLY_CAP}))   # new month
     with pytest.raises(DataError) as e:
         op.update_bookmaker_odds(NOW, FakeApi(fail="/bookmakers"), **paths)
@@ -240,3 +241,28 @@ def test_value_table():
     assert 0 < v.loc["1", "stake"] <= 0.05
     assert v.loc["X", "verdict"] == "nessun valore" and v.loc["X", "stake"] == 0
     assert v.loc["2", "verdict"] == "quota sospetta" and v.loc["2", "stake"] == 0
+
+
+def test_odds_due_points_gap_and_pace():
+    k = pd.Series([pd.Timestamp("2026-11-21 14:00", tz="UTC"), pd.Timestamp("2026-11-21 19:45", tz="UTC")])
+    due = lambda now, last, used=0: op.odds_due(pd.Timestamp(now, tz="UTC"), last and pd.Timestamp(last, tz="UTC"),
+                                               k, used, 2)
+    assert due("2026-11-13 12:00", None) == ""                     # nothing within the 7-day horizon
+    assert due("2026-11-19 12:00", None) == "primo scarico"
+    assert due("2026-11-20 13:00", "2026-11-19 12:00") == ""        # no point passed yet (first: 20/11 14:00)
+    assert "20/11 14:00" in due("2026-11-20 14:17", "2026-11-19 12:00")
+    assert due("2026-11-21 11:17", "2026-11-20 20:17") != ""        # 3 h before the 14:00 kickoff
+    assert due("2026-11-21 13:00", "2026-11-21 11:17") == ""        # less than MIN_GAP after the last one
+    assert due("2026-11-21 16:45", "2026-11-21 11:17") != ""        # 3 h before 19:45
+    assert due("2026-11-21 16:45", "2026-11-21 11:17", used=150) == ""   # over the pace: 200 x 2/3 of the month + 6
+    assert op.odds_due(pd.Timestamp("2026-11-21 23:00", tz="UTC"), None, k, 0, 2) == ""   # all started
+
+
+def test_default_books_bet365_only_on_the_top_leagues(paths):
+    api = FakeApi(books=("planetwin365.it", "bet365.it"))
+    op.update_bookmaker_odds(NOW, api, force=True, **paths)   # ACTIVE: Planetwin365 everywhere, bet365 top leagues
+    calls = [(c[1]["bookmaker"], c[1]["tournamentIds"]) for c in api.calls if c[0] == "/odds-by-tournaments"]
+    tops = {str(t) for d, t in json.loads(paths["reference_path"].read_text())["tournaments"].items() if d in op.TOP_LEAGUES}
+    assert [b for b, _ in calls] == ["planetwin365.it", "planetwin365.it", "bet365.it"]
+    assert set(calls[-1][1].split(",")) == tops
+    assert set(pd.read_csv(paths["out"]).bookmaker) == {"planetwin365.it", "bet365.it"}

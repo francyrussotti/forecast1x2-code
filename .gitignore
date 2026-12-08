@@ -37,3 +37,7 @@ sportmonks_token
 
 # Sito cifrato per GitHub Pages (python -m forecast1x2 sito): si pubblica su un altro repository
 site/
+outputs/formula2_features.csv
+
+# Cache delle stazioni Meteostat (python -m forecast1x2 meteo-storico): su git resta solo partite_meteo.csv
+data/raw/meteo/stazioni/

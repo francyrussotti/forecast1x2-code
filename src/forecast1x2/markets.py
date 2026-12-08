@@ -271,6 +271,26 @@ def devig(*odds):
     return [i / s for i in inv]
 
 
+def devig_power(*odds, iters: int = 60):
+    """Margin-free probabilities by the power method: p_i = (1/o_i)^k, with k such that they sum to 1.
+
+    Unlike the proportional method it takes more margin from long shots than from favourites, which removes
+    most of the favourite-longshot bias of the proportional method (README, «Battere la chiusura»).
+    Vectorised bisection on k; NaN where any odds are missing or not above 1."""
+    inv = np.column_stack([1 / np.asarray(o, dtype=float) for o in odds])
+    bad = ~np.isfinite(inv).all(axis=1) | (inv >= 1).any(axis=1)
+    inv = np.where(bad[:, None], 0.5, inv)
+    lo, hi = np.full(len(inv), 0.2), np.full(len(inv), 5.0)
+    for _ in range(iters):
+        k = (lo + hi) / 2
+        tot = (inv ** k[:, None]).sum(axis=1)
+        hi, lo = np.where(tot < 1, k, hi), np.where(tot < 1, lo, k)
+    P = inv ** ((lo + hi) / 2)[:, None]
+    P = P / P.sum(axis=1, keepdims=True)
+    P[bad] = np.nan
+    return [P[:, j] for j in range(P.shape[1])]
+
+
 def _num(df, *names):
     for n in names:
         if n in df.columns:
@@ -424,7 +444,7 @@ def load_params() -> dict:
 
 
 UPCOMING_COLS = ["league", "kickoff_utc", "home", "away", "p1", "p2", "p_over",
-                 "rate_home", "rate_away", "exp_home", "exp_away", "odds_fetched_at"]
+                 "rate_home", "rate_away", "exp_home", "exp_away", "odds_fetched_at", "odds_source"]
 
 
 def upcoming_rates(fd: pd.DataFrame, now: pd.Timestamp, fetched_at: pd.Timestamp, params: dict) -> pd.DataFrame:
@@ -448,8 +468,33 @@ def upcoming_rates(fd: pd.DataFrame, now: pd.Timestamp, fetched_at: pd.Timestamp
         "home": fd["HomeTeam"].str.strip().to_numpy(), "away": fd["AwayTeam"].str.strip().to_numpy(),
         "p1": inp.p1.round(5).to_numpy(), "p2": inp.p2.round(5).to_numpy(), "p_over": inp.p_over.round(5).to_numpy(),
         "rate_home": lh.round(6), "rate_away": la.round(6), "exp_home": mh.round(3), "exp_away": ma.round(3),
-        "odds_fetched_at": fetched_at.isoformat(timespec="seconds"),
+        "odds_fetched_at": fetched_at.isoformat(timespec="seconds"), "odds_source": "football-data",
     })[UPCOMING_COLS]
+
+
+def apply_market_odds(table: pd.DataFrame, market: pd.DataFrame, now: pd.Timestamp, params: dict) -> pd.DataFrame:
+    """Prefer the fresher Apify market probabilities (apify_odds.py) where available; add matches football-data
+    does not list yet. Rows older than ODDS_MAX_AGE or already started are ignored."""
+    if market is None or market.empty:
+        return table
+    mk = market[(pd.to_datetime(market.kickoff_utc, utc=True) > now)
+                & (now - pd.to_datetime(market.fetched_at, utc=True) <= ODDS_MAX_AGE)].copy()
+    if mk.empty:
+        return table
+    rho, nu = params["rho"], params.get("nu", 1.0)
+    lh, la, _ = fit_rates(mk.p1.to_numpy(), mk.p2.to_numpy(), mk.p_over.to_numpy(), rho, nu)
+    mh, ma = expected_goals(lh, la, rho, nu)
+    new = pd.DataFrame({"league": mk.league.to_numpy(), "kickoff_utc": mk.kickoff_utc.to_numpy(),
+                        "home": mk.home.to_numpy(), "away": mk.away.to_numpy(), "p1": mk.p1.round(5).to_numpy(),
+                        "p2": mk.p2.round(5).to_numpy(), "p_over": mk.p_over.round(5).to_numpy(),
+                        "rate_home": np.round(lh, 6), "rate_away": np.round(la, 6), "exp_home": np.round(mh, 3),
+                        "exp_away": np.round(ma, 3),
+                        "odds_fetched_at": pd.to_datetime(mk.fetched_at, utc=True).dt.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_numpy(),
+                        "odds_source": "apify"})
+    keys = set(zip(new.league, new.home, new.away))
+    old = table[[k not in keys for k in zip(table.league, table.home, table.away)]] if len(table) else table
+    out = pd.concat([old, new], ignore_index=True) if len(old) else new
+    return out.sort_values("kickoff_utc").reset_index(drop=True)[UPCOMING_COLS]
 
 
 def fair_odds_for(row, params: dict) -> pd.DataFrame:
@@ -467,8 +512,13 @@ def update_fair_odds(now: pd.Timestamp = None, fd_path=RAW / "fd_fixtures.csv", 
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
     if not fd_path.exists():
         return ["quote giuste: fixtures.csv non disponibile"]
-    table = upcoming_rates(parse_fd_fixtures(fd_path.read_bytes()), now, fetched_at_of(fd_path), load_params())
+    params = load_params()
+    table = upcoming_rates(parse_fd_fixtures(fd_path.read_bytes()), now, fetched_at_of(fd_path), params)
+    from .apify_odds import OUT as MARKET_ODDS
+    if MARKET_ODDS.exists():
+        table = apply_market_odds(table, pd.read_csv(MARKET_ODDS), now, params)
     out.parent.mkdir(exist_ok=True)
     write_csv_atomic(table, out)
-    print(f"quote giuste: {len(table)} partite, {len(MARKETS)} mercati")
+    n_mk = int((table.odds_source == "apify").sum()) if len(table) else 0
+    print(f"quote giuste: {len(table)} partite ({n_mk} con quote di mercato Apify del giorno), {len(MARKETS)} mercati")
     return []

@@ -3,6 +3,9 @@
 Ogni aggiornamento salva, per ogni partita con quote, la giocata più probabile e la più conveniente
 (advisor.py) e, una volta al giorno, le schedine pronte (advisor.PRESETS). Una riga entra una volta sola,
 almeno MIN_LEAD prima del calcio d'inizio, e non viene più modificata se non per l'esito.
+Dal 20/11/2026 le giocate si salvano una seconda volta, come tipi a parte con LATE_SUFFIX, quando la partita
+inizia entro LATE_WINDOW e le quote del bookmaker sono state scaricate in quella finestra (scarico delle 3 ore
+prima, oddspapi.FETCH_BEFORE): la prima registrazione resta com'era.
 
 Dopo la partita:
   - esito: dal risultato finale e del primo tempo (football-data), con le stesse funzioni dei mercati;
@@ -25,15 +28,35 @@ MIN_LEAD = pd.Timedelta(hours=1)
 VOID_AFTER = pd.Timedelta(days=7)
 UK = "Europe/London"   # football-data dates are UK dates
 PICK_COLS = ["logged_at", "kind", "league", "kickoff_utc", "home", "away", "group", "market", "bookmaker", "odds",
-             "prob", "value", "status", "profit", "close_prob", "clv"]
-SLIP_COLS = ["logged_at", "preset", "legs", "odds", "prob", "value", "status", "profit", "clv"]
+             "prob", "value", "status", "profit", "close_prob", "clv", "close_prob_power", "clv_power"]
+SLIP_COLS = ["logged_at", "preset", "legs", "odds", "prob", "value", "status", "profit", "clv", "clv_power"]
 KEYS = ["league", "home", "away"]
+LATE_WINDOW = pd.Timedelta(hours=4)   # scarico 3 ore prima + fino a 1 ora di ritardo del workflow orario
+LATE_SUFFIX = ", 3 ore prima"
+
+
+def late_odds(up: pd.DataFrame, bk: pd.DataFrame, now: pd.Timestamp) -> tuple:
+    """Matches starting within LATE_WINDOW, and only the bookmaker prices fetched inside that window."""
+    k = pd.to_datetime(up.kickoff_utc, utc=True)
+    up = up[k - LATE_WINDOW <= now]
+    if up.empty or "fetched_at" not in bk:
+        return up.iloc[:0], bk.iloc[:0]
+    kick = {(r.league, r.home, r.away): pd.Timestamp(r.kickoff_utc) for r in up.itertuples()}
+    kick = {key: (t.tz_localize("UTC") if t.tzinfo is None else t) for key, t in kick.items()}
+    fetched = pd.to_datetime(bk.fetched_at, utc=True)
+    ok = [key in kick and f >= kick[key] - LATE_WINDOW
+          for key, f in zip(zip(bk.league, bk.home, bk.away), fetched)]
+    return up, bk[ok]
 
 
 def _load(path: Path, cols: list) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=cols)
-    return pd.read_csv(path, dtype={"status": str, "home": str, "away": str, "league": str})
+    df = pd.read_csv(path, dtype={"status": str, "home": str, "away": str, "league": str})
+    for c in cols:   # registers written before a column was added
+        if c not in df:
+            df[c] = np.nan
+    return df
 
 
 def _uk_date(kickoff_utc) -> pd.Series:
@@ -57,7 +80,7 @@ def record_picks(vt: pd.DataFrame, reg: pd.DataFrame, now: pd.Timestamp, suffix:
     if new.empty:
         return reg
     new = new.assign(logged_at=now.isoformat(timespec="seconds"), status="aperta", profit=np.nan,
-                     close_prob=np.nan, clv=np.nan)[PICK_COLS]
+                     close_prob=np.nan, clv=np.nan, close_prob_power=np.nan, clv_power=np.nan)[PICK_COLS]
     return pd.concat([reg, new], ignore_index=True) if len(reg) else new.reset_index(drop=True)
 
 
@@ -78,7 +101,7 @@ def record_slips(vt: pd.DataFrame, reg: pd.DataFrame, now: pd.Timestamp) -> pd.D
         rows.append({"logged_at": now.isoformat(timespec="seconds"), "preset": name,
                      "legs": json.dumps(legs.to_dict("records"), ensure_ascii=False), "odds": round(m["odds"], 4),
                      "prob": round(m["prob"], 5), "value": round(m["value"], 5), "status": "aperta",
-                     "profit": np.nan, "clv": np.nan})
+                     "profit": np.nan, "clv": np.nan, "clv_power": np.nan})
     if not rows:
         return reg
     new = pd.DataFrame(rows, columns=SLIP_COLS)
@@ -89,7 +112,7 @@ def record_slips(vt: pd.DataFrame, reg: pd.DataFrame, now: pd.Timestamp) -> pd.D
 
 def results_table(seasons=None) -> pd.DataFrame:
     """Played matches with half-time goals and margin-free closing probabilities (1X2 and Over 2.5)."""
-    from .markets import _num, devig
+    from .markets import _num, devig, devig_power
     seasons = seasons or [CURRENT_SEASON]
     rows = []
     for div in list(LEAGUES) + list(SECOND_DIV.values()):
@@ -103,14 +126,17 @@ def results_table(seasons=None) -> pd.DataFrame:
             u = _num(d, "AvgC<2.5").fillna(_num(d, "B365C<2.5"))
             p1, _, p2 = devig(h, dr, a)
             po, _ = devig(o, u)
+            q1, _, q2 = devig_power(h, dr, a)
+            qo, _ = devig_power(o, u)
             rows.append(pd.DataFrame({
                 "league": div, "date": parse_dates(d.Date).dt.strftime("%Y-%m-%d").to_numpy(),
                 "home": d.HomeTeam.str.strip().to_numpy(), "away": d.AwayTeam.str.strip().to_numpy(),
                 "hg": pd.to_numeric(d.FTHG).to_numpy(), "ag": pd.to_numeric(d.FTAG).to_numpy(),
                 "h1": pd.to_numeric(d.HTHG, errors="coerce").to_numpy(),
                 "a1": pd.to_numeric(d.HTAG, errors="coerce").to_numpy(),
-                "c1": np.asarray(p1), "c2": np.asarray(p2), "cover": np.asarray(po)}))
-    cols = ["league", "date", "home", "away", "hg", "ag", "h1", "a1", "c1", "c2", "cover"]
+                "c1": np.asarray(p1), "c2": np.asarray(p2), "cover": np.asarray(po),
+                "c1p": np.asarray(q1), "c2p": np.asarray(q2), "coverp": np.asarray(qo)}))
+    cols = ["league", "date", "home", "away", "hg", "ag", "h1", "a1", "c1", "c2", "cover", "c1p", "c2p", "coverp"]
     if not rows:
         return pd.DataFrame(columns=cols)
     return pd.concat(rows, ignore_index=True).drop_duplicates(["league", "date", "home", "away"])[cols]
@@ -118,31 +144,40 @@ def results_table(seasons=None) -> pd.DataFrame:
 
 def leg_results(legs: pd.DataFrame, res: pd.DataFrame, params: dict) -> pd.DataFrame:
     """For each leg (league, kickoff_utc, home, away, group, market): played, won (1/0; NaN if refunded)
-    and the closing probability of that market (NaN without closing odds)."""
+    and the closing probability of that market (NaN without closing odds): close_prob with the proportional
+    method and the 1X2 calibration, close_prob_power with the power method and no calibration."""
     from .markets import fit_rates, market_outcomes, market_probs, override_1x2
     legs = legs.reset_index(drop=True)
     legs = legs.assign(date=_uk_date(legs.kickoff_utc).to_numpy())
     m = legs.merge(res, on=["league", "date", "home", "away"], how="left")
     played = (m.hg.notna() & m.h1.notna()).to_numpy()
-    out = pd.DataFrame({"played": played, "won": np.nan, "close_prob": np.nan})
+    out = pd.DataFrame({"played": played, "won": np.nan, "close_prob": np.nan, "close_prob_power": np.nan})
     if not played.any():
         return out
     p = m[played]
     Y = market_outcomes(p.hg, p.ag, p.h1, p.a1)
     Y.index = p.index
-    q = p[p[["c1", "c2", "cover"]].notna().all(axis=1)]
-    P = None
-    if len(q):
-        nu = params.get("nu", 1.0)
-        lh, la, _ = fit_rates(q.c1.to_numpy(), q.c2.to_numpy(), q.cover.to_numpy(), params["rho"], nu)
-        P = override_1x2(market_probs(lh, la, params["rho"], params["first_half_share"], nu), q.c1, q.c2, params)
+    nu = params.get("nu", 1.0)
+
+    def probs(c1, c2, co, calibrate):
+        q = p[p[[c1, c2, co]].notna().all(axis=1)] if c1 in p else p.iloc[:0]
+        if not len(q):
+            return None
+        lh, la, _ = fit_rates(q[c1].to_numpy(), q[c2].to_numpy(), q[co].to_numpy(), params["rho"], nu)
+        P = market_probs(lh, la, params["rho"], params["first_half_share"], nu)
+        P = override_1x2(P, q[c1], q[c2], params) if calibrate else P
         P.index = q.index
+        return P
+
+    P, PP = probs("c1", "c2", "cover", True), probs("c1p", "c2p", "coverp", False)
     for idx, r in p.iterrows():
         key = (r.group, r.market)
         if key in Y.columns:
             out.loc[idx, "won"] = Y.loc[idx, key]
             if P is not None and idx in P.index:
                 out.loc[idx, "close_prob"] = P.loc[idx, key]
+            if PP is not None and idx in PP.index:
+                out.loc[idx, "close_prob_power"] = PP.loc[idx, key]
     return out
 
 
@@ -164,6 +199,9 @@ def settle_picks(reg: pd.DataFrame, res: pd.DataFrame, params: dict, now: pd.Tim
             if not np.isnan(x.close_prob):
                 reg.loc[idx, "close_prob"] = round(float(x.close_prob), 5)
                 reg.loc[idx, "clv"] = round(float(r.odds) * float(x.close_prob) - 1, 5)
+            if not np.isnan(x.close_prob_power):
+                reg.loc[idx, "close_prob_power"] = round(float(x.close_prob_power), 5)
+                reg.loc[idx, "clv_power"] = round(float(r.odds) * float(x.close_prob_power) - 1, 5)
         elif pd.Timestamp(r.kickoff_utc) + VOID_AFTER < now:
             reg.loc[idx, "status"], reg.loc[idx, "profit"] = "annullata", 0.0
     return reg
@@ -185,13 +223,36 @@ def settle_slips(reg: pd.DataFrame, res: pd.DataFrame, params: dict, now: pd.Tim
             reg.loc[idx, "status"], reg.loc[idx, "profit"] = "vinta", float(np.prod(odds)) - 1
         if lr.close_prob.notna().all():
             reg.loc[idx, "clv"] = round(float(np.prod(legs.odds.to_numpy() * lr.close_prob.to_numpy())) - 1, 5)
+        if lr.close_prob_power.notna().all():
+            reg.loc[idx, "clv_power"] = round(float(np.prod(legs.odds.to_numpy() * lr.close_prob_power.to_numpy())) - 1, 5)
     return reg
+
+
+def backfill_power(picks: pd.DataFrame, slips: pd.DataFrame, res: pd.DataFrame, params: dict):
+    """Fill clv_power once for bets settled before the column existed. Only empty cells of the new columns are
+    written: status, profit, close_prob and clv stay exactly as they were."""
+    picks, slips = picks.copy(), slips.copy()
+    todo = picks.index[picks.status.isin(["vinta", "persa"]) & picks.clv_power.isna()]
+    if len(todo):
+        lr = leg_results(picks.loc[todo], res, params)
+        lr.index = todo
+        ok = lr.close_prob_power.notna()
+        picks.loc[todo[ok], "close_prob_power"] = lr.close_prob_power[ok].round(5)
+        picks.loc[todo[ok], "clv_power"] = (picks.loc[todo[ok], "odds"].astype(float) * lr.close_prob_power[ok] - 1).round(5)
+    for idx in slips.index[slips.status.isin(["vinta", "persa"]) & slips.clv_power.isna()]:
+        legs = pd.DataFrame(json.loads(slips.loc[idx, "legs"]))
+        lr = leg_results(legs, res, params)
+        if lr.close_prob_power.notna().all():
+            slips.loc[idx, "clv_power"] = round(float(np.prod(legs.odds.to_numpy() * lr.close_prob_power.to_numpy())) - 1, 5)
+    return picks, slips
 
 
 # ----------------------------------------------------------------- summary
 
 def summary(reg: pd.DataFrame, by: str = None, n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
-    """Settled bets: count, wins, return and average CLV, with week-bootstrap 95% CIs."""
+    """Settled bets: count, wins, return and average CLV, with week-bootstrap 95% CIs.
+
+    CLV is clv_power (power method) where the register has it, otherwise the older proportional clv."""
     from .evaluation import _roi_ci
     rng = np.random.default_rng(seed)
     done = reg[reg.status.isin(["vinta", "persa", "rimborsata"])].copy()
@@ -202,7 +263,8 @@ def summary(reg: pd.DataFrame, by: str = None, n_boot: int = 2000, seed: int = 0
     for name, g in groups:
         p = g.profit.to_numpy(dtype=float)
         lo, hi = _roi_ci(p, g.week.to_numpy(), n_boot, rng)
-        c = g.dropna(subset=["clv"])
+        col = "clv_power" if "clv_power" in g and g.clv_power.notna().any() else "clv"
+        c = g.dropna(subset=[col]).assign(clv=lambda d: d[col])
         clo, chi = _roi_ci(c.clv.to_numpy(dtype=float), c.week.to_numpy(), n_boot, rng)
         rows.append({"group": name, "bets": len(g), "wins": int((g.status == "vinta").sum()),
                      "roi": p.mean() if len(p) else np.nan, "roi_lo": lo, "roi_hi": hi,
@@ -222,17 +284,35 @@ def update_tracking(now: pd.Timestamp = None, picks_path: Path = PICKS, slips_pa
     if FAIR_ODDS_OUT.exists() and BOOKMAKER_ODDS.exists():
         up, bk = pd.read_csv(FAIR_ODDS_OUT), pd.read_csv(BOOKMAKER_ODDS)
         up = up[pd.to_datetime(up.kickoff_utc, utc=True) > now]
+        if len(up):   # same rule as the advice: no match with a starter out after the odds
+            from .absences import load_starters
+            from .advisor import late_absences
+            late = set(late_absences(up, load_starters()))
+            up = up[[k not in late for k in zip(up.league, up.home, up.away)]]
         if len(up) and len(bk):
-            vt = value_table(up, bk, params, {})
-            if len(vt):
-                picks, slips = record_picks(vt, picks, now), record_slips(vt, slips, now)
+            vt = value_table(up, bk, params, {}, best=False)
+            several = "bookmaker" in bk and bk.bookmaker.nunique() > 1
+            if len(vt):   # with Planetwin365 only, the «best of all» picks would repeat the Planetwin365 ones
+                picks = record_picks(vt, picks, now) if several else picks
+                slips = record_slips(vt, slips, now)
             pw = bk[bk.bookmaker == "planetwin365.it"] if "bookmaker" in bk else bk.iloc[:0]
             vt_pw = value_table(up, pw, params, {}) if len(pw) else pd.DataFrame()
             if len(vt_pw):   # the user's bookmaker: the advice they can actually play
                 picks = record_picks(vt_pw, picks, now, " (Planetwin365)")
-    if (picks.status == "aperta").any() or (slips.status == "aperta").any():
+            up3, bk3 = late_odds(up, bk, now)   # second record, 3 hours before, with the fresh odds
+            if len(up3) and len(bk3):
+                vt3 = value_table(up3, bk3, params, {}, best=False)
+                if len(vt3) and several:
+                    picks = record_picks(vt3, picks, now, " (" + LATE_SUFFIX[2:] + ")")
+                pw3 = bk3[bk3.bookmaker == "planetwin365.it"] if "bookmaker" in bk3 else bk3.iloc[:0]
+                vt3_pw = value_table(up3, pw3, params, {}) if len(pw3) else pd.DataFrame()
+                if len(vt3_pw):
+                    picks = record_picks(vt3_pw, picks, now, " (Planetwin365" + LATE_SUFFIX + ")")
+    if ((picks.status == "aperta").any() or (slips.status == "aperta").any()
+            or picks.clv_power.isna().any() or slips.clv_power.isna().any()):
         res = results_table()
         picks, slips = settle_picks(picks, res, params, now), settle_slips(slips, res, params, now)
+        picks, slips = backfill_power(picks, slips, res, params)
     picks_path.parent.mkdir(parents=True, exist_ok=True)
     write_csv_atomic(picks[PICK_COLS], picks_path)
     write_csv_atomic(slips[SLIP_COLS], slips_path)

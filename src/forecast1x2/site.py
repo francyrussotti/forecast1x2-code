@@ -95,7 +95,7 @@ def png(size: int) -> bytes:
 # --------------------------------------------------------------------- data
 
 def _leg(r) -> dict:
-    return {"league": LEAGUE_NAMES.get(r.league, r.league), "kickoff": r.kickoff_utc, "home": r.home, "away": r.away,
+    return {"code": r.league, "league": LEAGUE_NAMES.get(r.league, r.league), "kickoff": r.kickoff_utc, "home": r.home, "away": r.away,
             "group": r.group, "market": r.market, "odds": _f(r.odds, 3), "bookmaker": r.bookmaker,
             "prob": _f(r.prob)}
 
@@ -131,7 +131,8 @@ def reliability(picks: pd.DataFrame, slips: pd.DataFrame = None) -> dict:
     n = len(done)
     strength = ("ancora poche partite" if n < 100 else "indicativa" if n < 500 else "solida" if n < 2000
                 else "molto solida")
-    clv = done.clv.dropna().to_numpy(float) if "clv" in done else np.array([])
+    col = "clv_power" if "clv_power" in done and done.clv_power.notna().any() else "clv"   # power method if available
+    clv = done[col].dropna().to_numpy(float) if col in done else np.array([])
     out = {"n": n, "pred": _f(p.mean()), "actual": _f(y.mean()), "gap": _f(gap), "verdict": verdict,
            "strength": strength, "bands": bands, "clv": _f(clv.mean()) if len(clv) else None, "clv_n": int(len(clv)),
            "since": str(done.kickoff_utc.min())[:10]}
@@ -173,9 +174,13 @@ def site_data(now: pd.Timestamp = None) -> dict:
         up = up[pd.to_datetime(up.kickoff_utc, utc=True) > now].sort_values("kickoff_utc")
     # two versions of every piece of advice: only Planetwin365 (the user's bookmaker) and the best of all
     key = lambda df: {(r.league, r.home, r.away): r for r in df.itertuples()} if len(df) else {}
+    from .absences import load_starters
+    starters = load_starters()
+    late = advisor.late_absences(up, starters) if len(up) else {}
     V = {}
     for name, b_ in {"pw": bk[bk.bookmaker == PW_BOOK] if len(bk) else bk, "all": bk}.items():
-        vt_ = value_table(up, b_, params, err) if len(up) and len(b_) else pd.DataFrame()
+        vt_ = value_table(up, b_, params, err, best=False) if len(up) and len(b_) else pd.DataFrame()
+        vt_ = advisor.drop_matches(vt_, late)   # a starter out after the odds: the probability is stale
         V[name] = {"vt": vt_, "best": best_prices(b_) if len(b_) else b_,
                    "bp": key(advisor.best_picks(vt_)) if len(vt_) else {},
                    "cp": key(advisor.cheapest_picks(vt_)) if len(vt_) else {}}
@@ -208,16 +213,22 @@ def site_data(now: pd.Timestamp = None) -> dict:
 
     variants = {}
     for name, v in V.items():
-        presets, custom = [], []
+        presets, custom, systems = [], [], []
         if len(v["vt"]):
             for pname, (k, target) in advisor.PRESETS.items():
-                m = advisor.best_multiple(v["vt"], k, target)
-                presets.append({"name": pname, "slip": _slip(m) if m else None})
+                alts = advisor.alternative_slips(v["vt"], k, target, advisor.PRESET_ALTERNATIVES)
+                presets.append({"name": pname, "k": k, "slip": _slip(alts[0]) if alts else None,
+                                "alts": [_slip(m) for m in alts[1:]]})
             for k, target in CUSTOM_SLIPS:
                 for obj in ("prob", "value"):
                     custom.append({"k": k, "target": target, "objective": obj,
-                                   "slips": [_slip(m) for m in advisor.alternative_slips(v["vt"], k, target, 3, obj)]})
-        variants[name] = {"presets": presets, "custom": custom}
+                                   "slips": [_slip(m) for m in advisor.alternative_slips(v["vt"], k, target, 5, obj)]})
+            for sname, s in advisor.best_systems(v["vt"], stake=1.0).items():   # per euro: the page scales it
+                systems.append({"name": sname, "sys": None if s is None else {
+                    "legs": [_leg(r) for r in s["legs"].itertuples()], "bets": s["bets"],
+                    "win": _f(s["win_prob"]), "profit": _f(s["profit_prob"]), "min": _f(s["min_payout"]),
+                    "max": _f(s["max_payout"]), "value": _f(s["value"])}})
+        variants[name] = {"presets": presets, "custom": custom, "systems": systems}
     presets, custom = variants["all"]["presets"], variants["all"]["custom"]
 
     picks, slips = _read(PICKS), _read(SLIPS)
@@ -241,12 +252,262 @@ def site_data(now: pd.Timestamp = None) -> dict:
         "ou": _summary(ou) if len(ou) else [],
         "recent": [{"kickoff": r.kickoff_utc, "match": f"{r.home} – {r.away}", "market": r.market,
                     "odds": _f(r.odds, 3), "bookmaker": BOOKMAKERS.get(r.bookmaker, r.bookmaker),
-                    "status": r.status, "clv": _f(r.clv)} for r in recent.itertuples()],
+                    "status": r.status, "clv": _f(r.clv_power if pd.notna(getattr(r, "clv_power", np.nan)) else r.clv)}
+                   for r in recent.itertuples()],
     }
     return {"updated": meta.get("data_updated_at"), "odds_fetched": bk.fetched_at.max() if len(bk) else None,
-            "bookmakers": BOOKMAKERS, "disclaimer": DISCLAIMER, "history": HISTORY,
+            "bookmakers": {b: BOOKMAKERS.get(b, b) for b in sorted(set(bk.bookmaker))}
+            if len(bk) and "bookmaker" in bk else BOOKMAKERS, "disclaimer": DISCLAIMER, "history": HISTORY,
             "rules": {"min_odds": advisor.MIN_ODDS, "max_odds": advisor.MAX_ODDS, "max_cost": advisor.MAX_COST},
-            "matches": matches, "presets": presets, "custom": custom, "variants": variants, "tracking": tracking}
+            "absent": {f"{lg}|{t}": [{"player": p, "role": r, "games": _f(g, 0), "team_games": _f(tg, 0)}
+                                     for p, r, g, tg in zip(d.player, d.role, d.games, d.team_games)]
+                       for (lg, t), d in starters.groupby(["league", "canonical"])} if len(starters) else {},
+            "late": [{"league": LEAGUE_NAMES.get(k[0], k[0]), "home": k[1], "away": k[2], "players": v}
+                     for k, v in late.items()],
+            "push_key": _push_key(), "survivor": survivor_data(now), "model": model_data(params), "strategy": strategy_data(), "matches": matches, "calendar": calendar_data(now, matches), "presets": presets, "custom": custom, "variants": variants, "tracking": tracking}
+
+
+def _push_key():
+    """Public VAPID key for the notifications (None without the VAPID_PRIVATE_KEY secret: no button)."""
+    try:
+        from .notify import public_key
+        return public_key()
+    except Exception:   # noqa: BLE001  a bad key never blocks the site
+        return None
+
+
+SERVICE_WORKER = """"use strict";
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
+self.addEventListener("push", e => {
+  let m = {};
+  try { m = e.data ? e.data.json() : {}; } catch (err) { m = {body: e.data ? e.data.text() : ""}; }
+  e.waitUntil(self.registration.showNotification(m.title || "Forecast 1X2", {
+    body: m.body || "", tag: m.tag || "f1x2", icon: "icon-192.png", badge: "icon-192.png", data: {url: m.url || "./"}}));
+});
+self.addEventListener("notificationclick", e => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || "./";
+  e.waitUntil(self.clients.matchAll({type: "window", includeUncontrolled: true}).then(list => {
+    for (const c of list) { if ("focus" in c) { c.navigate(url).catch(() => {}); return c.focus(); } }
+    return self.clients.openWindow(url);
+  }));
+});
+"""
+
+
+# ------------------------------------------------------------- calendario
+
+CALENDAR_DAYS = 14   # orizzonte del calendario della scheda Partite
+
+
+def calendar_data(now: pd.Timestamp, matches: list, days: int = CALENDAR_DAYS) -> list:
+    """Upcoming matches of the next `days` days, by kickoff: the 5 leagues from the calendar
+    (data/processed/fixtures.csv) with the model's 1X2 where outputs/predictions.csv has it, plus the
+    matches with odds (second divisions included). "mid" points to the match detail when there are odds."""
+    from .data import PROCESSED
+    fx = _read(PROCESSED / "fixtures.csv")
+    pr = _read(ROOT / "outputs" / "predictions.csv")
+    probs = {(r.league, r.home, r.away): [_f(r.p1), _f(r.px), _f(r.p2)] for r in pr.itertuples()} if len(pr) else {}
+    by_name = {v: k for k, v in LEAGUE_NAMES.items()}
+    with_odds = {(by_name.get(m["league"], m["league"]), m["home"], m["away"]): m for m in matches}
+    rows, seen = [], set()
+    if len(fx):
+        k = pd.to_datetime(fx.kickoff_utc, utc=True)
+        fx = fx[(k > now) & (k <= now + pd.Timedelta(days=days))]
+        for r in fx.itertuples():
+            key = (r.league, r.home, r.away)
+            m = with_odds.get(key)
+            rows.append({"kickoff": pd.Timestamp(r.kickoff_utc).isoformat(), "league": LEAGUE_NAMES.get(r.league, r.league),
+                         "round": None if pd.isna(r.round) else int(r.round), "home": r.home, "away": r.away,
+                         "p": probs.get(key), "mid": m["id"] if m else None})
+            seen.add(key)
+    for key, m in with_odds.items():   # matches with odds outside the 5 leagues' calendar
+        if key not in seen:
+            rows.append({"kickoff": pd.Timestamp(m["kickoff"]).isoformat(), "league": m["league"], "round": None,
+                         "home": m["home"], "away": m["away"], "p": probs.get(key), "mid": m["id"]})
+    return sorted(rows, key=lambda x: (x["kickoff"], x["league"], x["home"]))
+
+
+# ------------------------------------------------------------- strategia
+
+BOOK_COST_MOMENT = "3h"   # costo di ogni bookmaker: CLV medio di tutte le sue quote 3 ore prima (regola pinnacle-v1)
+
+
+def strategy_data() -> dict:
+    """Data for the «Strategia» tab: what each bookmaker costs (average CLV of all its odds against the Pinnacle
+    close: outputs/costo_bookmaker.json for all the Italian books, otherwise outputs/pinnacle_v1.json), the best
+    combinations of 2 and 3 accounts, and the user's real bets (data/tips/mie_giocate.csv, settled by mybets)."""
+    costs, combos, fixtures = [], [], None
+    cb = ROOT / "outputs" / "costo_bookmaker.json"   # all the Italian books (quote_storiche.book_costs), if measured
+    pv = ROOT / "outputs" / "pinnacle_v1.json"
+    if cb.exists():
+        c = json.loads(cb.read_text())
+        fixtures = c.get("fixtures")
+        for r in c.get("books", []):
+            costs.append({"market": r["market"], "book": str(r.get("name") or r["book"]).replace(" IT", ""),
+                          "code": r["book"], "cost": _f(r["cost"]), "n": int(r["n"]), "coverage": _f(r.get("coverage"), 3),
+                          "exchange": bool(r.get("exchange"))})
+        seen = set()   # a 3-account combo costing like a 2-account one adds nothing: shown once, the shorter
+        for k in (2, 3):   # books with identical prices give identical combos: one row each, Planetwin365 first
+            rows = sorted([x for x in c.get("combos", []) if x.get("k") == k],
+                          key=lambda x: ((x.get("1X2") or 1) + (x.get("O/U 2,5") or 1), "planetwin365.it" not in x["books"]))
+            keep = []
+            for x in rows:
+                key = (round(x.get("1X2") or 1, 4), round(x.get("O/U 2,5") or 1, 4))
+                if key not in seen:
+                    seen.add(key)
+                    keep.append(x)
+            for r in keep[:3]:
+                combos.append({"k": k, "books": [str(n).replace(" IT", "") for n in r["names"]], "codes": r["books"],
+                               "1X2": _f(r.get("1X2")), "O/U 2,5": _f(r.get("O/U 2,5"))})
+    elif pv.exists():
+        from .oddspapi import BOOKMAKERS
+        for r in json.loads(pv.read_text()).get("rows", []):
+            if r.get("t") is None and r.get("moment") == BOOK_COST_MOMENT and r.get("n"):
+                costs.append({"market": r["market"], "book": BOOKMAKERS.get(r["book"], r["book"]), "code": r["book"],
+                              "cost": _f(-r["clv"]), "n": int(r["n"])})
+    my = []
+    try:
+        from . import mybets
+        bets = mybets.load()
+        if len(bets):
+            from .markets import load_params
+            from .tracking import results_table
+            s = mybets.settle(bets, results_table(), load_params())
+            first = bets.groupby("schedina", sort=False).kickoff_utc.min()
+            my = [{"id": str(r.schedina), "date": str(first.get(r.schedina, ""))[:10], "legs": int(r.gambe),
+                   "odds": _f(r.quota, 3), "stake": _f(r.puntata, 2), "status": r.esito, "profit": _f(r.guadagno, 2),
+                   "clv": _f(r.clv)} for r in s.itertuples()]
+    except Exception as e:   # noqa: BLE001  the user's own file: a mistake there must not block the site
+        print(f"strategia: giocate non lette ({e})")
+    return {"costs": costs, "combos": combos, "fixtures": fixtures, "my": my}
+
+
+# ------------------------------------------------------------- il modello
+
+BACKTEST_LABELS = {"ensemble": "Ensemble Dixon-Coles + Elo (in uso)", "model": "Solo Dixon-Coles", "elo": "Solo Elo",
+                   "ols": "Regressione lineare (OLS)", "market_open": "Mercato all'apertura",
+                   "market": "Mercato di chiusura", "baseline": "Frequenze storiche 1/X/2"}
+
+
+def model_data(market_params: dict = None) -> dict:
+    """Parameters for the «Modello» tab, which explains the calculation in general (the same for every match):
+    model hyperparameters, today's league parameters, the market-model parameters and the backtest.
+    Read only from outputs/: nothing is re-estimated here."""
+    outputs = ROOT / "outputs"
+    meta = json.loads((outputs / "meta.json").read_text()) if (outputs / "meta.json").exists() else {}
+    hp = {k: _f(meta.get(k)) for k in ["xi", "l2", "ensemble_a", "elo_k", "elo_regress", "xg_weight"]}
+    leagues = {}
+    for lg, m in (meta.get("model") or {}).items():
+        leagues[lg] = {"name": LEAGUE_NAMES.get(lg, lg), "mu": _f(m.get("mu")), "home": _f(m.get("home")),
+                       "rho": _f(m.get("rho")), "delta": _f(m.get("delta")), "kappa": _f(m.get("kappa")),
+                       "n": int(m.get("train_matches") or 0), "last": m.get("last_train_date")}
+    bt = _read(outputs / "backtest_metrics.csv", dtype={"season": str})
+    backtest = []
+    if len(bt):
+        t = bt[(bt.league == "tutti") & (bt.season == "tutte")].set_index("source")
+        backtest = [{"label": lab, "n": int(t.n[s]), "log_loss": _f(t.log_loss[s]), "brier": _f(t.brier[s]),
+                     "rps": _f(t.rps[s])} for s, lab in BACKTEST_LABELS.items() if s in t.index]
+    mp = market_params or {}
+    return {"hp": hp, "leagues": leagues, "backtest": backtest,
+            "markets": {"rho": _f(mp.get("rho")), "nu": _f(mp.get("nu")), "share": _f(mp.get("first_half_share")),
+                        "calib": mp.get("calib_1x2")}}
+
+
+# ------------------------------------------------------- squadra della giornata
+
+SURVIVOR = ROOT / "data" / "tips" / "squadra_giornata.csv"   # season,round,team,date: the user's picks, durable copy
+SURVIVOR_LEAGUE = "I1"
+
+
+PLAN_SHORT = 5          # «superare le prossime 5 giornate»: la misura più leggibile del piano
+PLAN_HORIZON = 8       # giornate guardate avanti (la pagina offre 5, 8, 12): con 20 la probabilità di superare
+                       # le prossime 5 scendeva dal 12% al 5% (17/11/2026), troppo lontano sacrifica il vicino
+PLAN_ALTERNATIVES = 8  # squadre della giornata di cui si mostra il costo rispetto al piano migliore
+
+
+def survivor_plan(win: dict, teams: list, rounds: list, horizon: int = None) -> dict:
+    """Best «one different team per round» plan: maximises the chance of surviving every round of the plan.
+
+    win[(team, round)] = probability that the team wins its match of that round (missing = no match).
+    Horizon: `horizon` rounds (the page uses PLAN_HORIZON by default), never more than the available teams.
+    Exact solution: assignment problem on
+    −log(probability), so the product of the probabilities is the largest possible."""
+    from scipy.optimize import linear_sum_assignment
+    rounds = rounds[:min(len(teams), horizon or len(rounds))]
+    if not teams or not rounds:
+        return {"rounds": [], "picks": [], "short": None, "all": None}
+    C = np.array([[-np.log(max(win.get((t, r), 0.0), 1e-9)) for r in rounds] for t in teams])
+    ti, ri = linear_sum_assignment(C)
+    picks = sorted([(rounds[j], teams[i], win.get((teams[i], rounds[j]), 0.0)) for i, j in zip(ti, ri)])
+    probs = [p for _, _, p in picks]
+    return {"rounds": rounds, "picks": [{"round": int(r), "team": t, "win": _f(p)} for r, t, p in picks],
+            "short": _f(float(np.prod(probs[:PLAN_SHORT]))), "all": _f(float(np.prod(probs)), 8)}
+
+
+def survivor_data(now: pd.Timestamp = None) -> dict:
+    """Serie A, next round: every team's chance of winning its match, for «one team per round, never the same twice».
+
+    Probability: from the market's fair odds when they exist (outputs/fair_odds.csv, about 24 hours before the
+    match), otherwise from the model (outputs/predictions.csv). Picks: data/tips/squadra_giornata.csv (durable)
+    plus the ones tapped on the page (saved on the device); the page merges them and hides the used teams.
+    Results of the season are passed so the page can say whether each pick won.
+
+    Plan: the best assignment of the still available teams to the next rounds (survivor_plan), with this round
+    from the odds when there are any and the later rounds from the model (outputs/stagione_I1.csv); and, for the
+    strongest teams of this round, how much choosing them now costs against the best plan.
+    Late absences: starters announced out after the odds used (advisor.late_absences): the number may be stale."""
+    from .data import CURRENT_SEASON
+    from .tracking import results_table
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    season = f"20{CURRENT_SEASON[:2]}/{CURRENT_SEASON[2:]}"
+    pr = _read(ROOT / "outputs" / "predictions.csv")
+    pr = pr[(pr.league == SURVIVOR_LEAGUE) & (pr.status == "giornata")] if len(pr) else pr
+    teams, rnd, late = [], None, {}
+    if len(pr):
+        rnd = int(pr["round"].min())
+        pr = pr[pr["round"] == rnd]
+        fo_all = _read(ROOT / "outputs" / "fair_odds.csv")
+        fo_all = fo_all[fo_all.league == SURVIVOR_LEAGUE] if len(fo_all) else fo_all
+        fo = {(r.home, r.away): r for r in fo_all.itertuples()} if len(fo_all) else {}
+        try:
+            from .absences import load_starters
+            from .advisor import late_absences
+            late = late_absences(fo_all, load_starters()) if len(fo_all) else {}
+        except Exception as e:   # noqa: BLE001  absences are an extra: never block the page
+            print(f"survival: assenze non disponibili ({e})")
+        for r in pr.itertuples():
+            m = fo.get((r.home, r.away))
+            p1, p2, src = (m.p1, m.p2, "quote") if m is not None else (r.p1, r.p2, "modello")
+            out_ = late.get((SURVIVOR_LEAGUE, r.home, r.away), [])
+            for team, opp, home, pw, pl in [(r.home, r.away, True, p1, p2), (r.away, r.home, False, p2, p1)]:
+                gone = [x[:-len(team) - 3] for x in out_ if x.endswith(f"({team})")]
+                teams.append({"team": team, "opp": opp, "home": home, "kickoff": r.kickoff_utc, "win": _f(pw),
+                              "draw": _f(1 - p1 - p2), "loss": _f(pl), "src": src, "late": gone})
+        teams.sort(key=lambda t: -(t["win"] or 0))
+    picks = _read(SURVIVOR, dtype={"season": str})
+    picks = [{"season": str(r.season), "round": int(r.round), "team": str(r.team), "date": str(r.date)[:10]}
+             for r in picks.itertuples()] if len(picks) else []
+    res = results_table()
+    res = res[res.league == SURVIVOR_LEAGUE] if len(res) else res
+    results = {}
+    for r in res.itertuples():
+        results.setdefault(r.home, []).append([r.date, int(r.hg), int(r.ag)])
+        results.setdefault(r.away, []).append([r.date, int(r.ag), int(r.hg)])
+    # every remaining round: this one from `teams` (odds or model), the later ones from the model
+    win = {}
+    st = _read(ROOT / "outputs" / f"stagione_{SURVIVOR_LEAGUE}.csv")
+    for r in (st.itertuples() if len(st) else []):
+        if rnd is not None and int(r.round) <= rnd:
+            continue
+        for team, p in [(r.home, r.p1), (r.away, r.p2)]:
+            win[(team, int(r.round))] = max(win.get((team, int(r.round)), 0.0), float(p))
+    for t in teams:
+        win[(t["team"], rnd)] = max(win.get((t["team"], rnd), 0.0), t["win"] or 0.0)
+    future = sorted({r for _, r in win})
+    return {"season": season, "round": rnd, "teams": teams, "picks": picks, "results": results,
+            "win": [[t, r, _f(p)] for (t, r), p in win.items()], "future_rounds": future}
 
 
 # -------------------------------------------------------------------- build
@@ -259,7 +520,7 @@ def build_site(out: Path = SITE, password: str = None, now: pd.Timestamp = None)
     data = site_data(now)
     plain = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode()
     template = (Path(__file__).parent / "site_template.html").read_text()
-    digest = hashlib.sha256(plain + template.encode()).hexdigest()[:16]   # new data or new page: republish
+    digest = hashlib.sha256(plain + template.encode() + SERVICE_WORKER.encode()).hexdigest()[:16]   # new data or new page: republish
     out.mkdir(parents=True, exist_ok=True)
     write_atomic(out / "data.json", json.dumps(encrypt(plain, password)))
     write_atomic(out / "index.html", template)
@@ -270,6 +531,7 @@ def build_site(out: Path = SITE, password: str = None, now: pd.Timestamp = None)
                   {"src": "icon-512.png", "sizes": "512x512", "type": "image/png"}]}, indent=1))
     for size, name in [(180, "apple-touch-icon.png"), (192, "icon-192.png"), (512, "icon-512.png")]:
         (out / name).write_bytes(png(size))
+    write_atomic(out / "sw.js", SERVICE_WORKER)
     (out / ".nojekyll").write_text("")
     write_atomic(out / "version.txt", digest + "\n")
     print(f"sito: {len(data['matches'])} partite, {len(data['presets'])} schedine pronte, contenuto {digest}")

@@ -111,6 +111,7 @@ def walk_forward(history: pd.DataFrame, season: str, xi: float, l2: float, xg_we
                 "league": g.league, "season": season, "date": g.date, "week_start": wk,
                 "home": g.home, "away": g.away, "result": g.result,
                 "model_1": pred["p1"], "model_X": pred["px"], "model_2": pred["p2"],
+                "dc_xg_home": pred["xg_home"], "dc_xg_away": pred["xg_away"],
                 "baseline_1": freq[0], "baseline_X": freq[1], "baseline_2": freq[2],
                 "odds_h": g.odds_h, "odds_d": g.odds_d, "odds_a": g.odds_a,
                 "open_h": getattr(g, "open_h", np.nan), "open_d": getattr(g, "open_d", np.nan),

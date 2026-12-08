@@ -4,7 +4,8 @@
 predictions only when a trigger has passed since the last update:
   - 24h and 3h before each kickoff (early odds and fresh predictions),
   - 3h and 24h after each kickoff (results; football-data can lag by a day),
-  - at least once every 24h.
+  - at least once every 24h,
+  - every evening at END_OF_DAY (Italian time): the calendar is reloaded at the end of each day.
 Otherwise it exits immediately without network access.
 """
 import json
@@ -16,6 +17,8 @@ from .data import PROCESSED, ROOT
 
 OFFSETS = [pd.Timedelta(hours=-24), pd.Timedelta(hours=-3), pd.Timedelta(hours=3), pd.Timedelta(hours=24)]
 HEARTBEAT = pd.Timedelta(hours=24)
+END_OF_DAY_HOUR = 23   # ora italiana: aggiornamento fisso di fine giornata (calendario e risultati del giorno)
+ITALY = "Europe/Rome"
 META = ROOT / "outputs" / "meta.json"
 
 
@@ -25,12 +28,26 @@ def triggers(kickoffs: pd.Series) -> pd.Series:
     return pd.concat([k + off for off in OFFSETS]).sort_values().reset_index(drop=True)
 
 
+def last_end_of_day(now: pd.Timestamp) -> pd.Timestamp:
+    """The most recent end-of-day moment (END_OF_DAY_HOUR, Italian time) not after now, in UTC."""
+    local = now.tz_convert(ITALY)
+    eod = local.normalize().tz_localize(None) + pd.Timedelta(hours=END_OF_DAY_HOUR)
+    eod = eod.tz_localize(ITALY)
+    if eod > local:
+        eod = (local.normalize().tz_localize(None) - pd.Timedelta(days=1)
+               + pd.Timedelta(hours=END_OF_DAY_HOUR)).tz_localize(ITALY)
+    return eod.tz_convert("UTC")
+
+
 def update_due(now: pd.Timestamp, kickoffs: pd.Series, last_update) -> str:
     """Reason for updating now, or '' if nothing is due."""
     if last_update is None:
         return "nessun aggiornamento precedente"
     if now - last_update >= HEARTBEAT:
         return "ultimo aggiornamento più vecchio di 24 ore"
+    eod = last_end_of_day(now)
+    if last_update < eod:
+        return f"fine giornata ({eod.tz_convert(ITALY):%Y-%m-%d %H:%M} ora italiana): calendario"
     t = triggers(kickoffs)
     passed = t[(t > last_update) & (t <= now)]
     if not passed.empty:
@@ -42,6 +59,7 @@ def next_update(now: pd.Timestamp, kickoffs: pd.Series, last_update) -> pd.Times
     """When the next update will happen (first trigger after now, or the heartbeat)."""
     t = triggers(kickoffs)
     candidates = [t[t > now].min()] if (t > now).any() else []
+    candidates.append(last_end_of_day(now + pd.Timedelta(days=1)))
     if last_update is not None:
         candidates.append(last_update + HEARTBEAT)
     return min(candidates) if candidates else now
@@ -86,5 +104,10 @@ def _run_locked() -> int:
     except DataError as e:   # retried at the next run, since data_updated_at did not move
         log(f"ERRORE: {e}")
         return 1
+    try:   # regole in prova: la decisione si prende da sola quando il campione è completo
+        from .decisioni import check_shots
+        log(check_shots())
+    except Exception as e:   # noqa: BLE001  never blocks the update
+        log(f"decisioni: controllo non riuscito ({e})")
     log("aggiornamento completato")
     return 0
