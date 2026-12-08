@@ -333,7 +333,12 @@ con soglie per divisione, pesi exp(−ξ·giorni) e penalità L2. Per la partita
 
 Differenza −0,0093, IC 95% (bootstrap su settimane intere) da −0,0133 a −0,0050; migliora in entrambe le stagioni (2024/25 da 0,9808 a 0,9737, 2025/26 da 0,9936 a 0,9822). Il distacco dal mercato di chiusura passa da +0,018 a +0,009: la metà resta, perché le quote della partita sanno cose (formazioni, notizie dell'ultima settimana) che le quote passate non hanno.
 
-**Cosa non cambia.** Il backtest principale (`backtest_metrics.csv`), la ricalibrazione di luglio e la regola `tiri-v1` (il registro confronta sempre l'ensemble Dixon-Coles + Elo con e senza tiri) riguardano l'ensemble. I gol attesi e il risultato più probabile restano quelli del Dixon-Coles. Le schedine e i 181 mercati partono dalle quote, come prima. In `predictions.csv` ci sono anche `ens_*` (ensemble) e `mr_*` (rating di mercato).
+**Altre prove sulla previsione finale (9/12/2026, `scripts/prova_mercato_v3.py`, `outputs/mercato_v3.json`; stessa regola: scelta su due stagioni di calibrazione, misura sulla terza, soglia 0,0005):**
+- `mercato-v3`, griglia più larga (λ fino a 0,0003, ξ fino a 0,06): +0,00034 a rotazione, **scartata**. Sulla verifica 2024-26 avrebbe migliorato (−0,0009, IC 95% da −0,0014 a −0,0004), ma la verifica non decide.
+- `calib-finale-v1`, correzione logit della previsione finale (P ∝ exp(a_j + b·log p)): +0,00117, **scartata**: la previsione finale è già calibrata.
+- Ritmo della ricalibrazione (simulazione sul 2024-26, parametri scelti solo col passato, contro parametri fissi): stagionale +0,00015, trimestrale +0,0005, mensile +0,0006 (peggiorano: inseguono il rumore); mensile sugli ultimi 12 mesi −0,00058 ma IC 95% da −0,0013 a +0,0001, e con 6 o 24 mesi peggiora. Resta una volta l'anno, ma da ora include il rating di mercato (`ricalibrazione-mercato-S`). La griglia di quella regola è stata scritta dopo aver visto queste prove, che usavano anche il 2025/26 come verifica: la prima decisione (stagione 2025/26) non è quindi del tutto indipendente.
+
+**Cosa non cambia.** Il backtest principale (`backtest_metrics.csv`) e la regola `tiri-v1` (il registro confronta sempre l'ensemble Dixon-Coles + Elo con e senza tiri) riguardano l'ensemble; la ricalibrazione di luglio ricalibra anche il rating di mercato, con una regola a parte (`ricalibrazione-mercato-S`, «Cicli automatici»). I gol attesi e il risultato più probabile restano quelli del Dixon-Coles. Le schedine e i 181 mercati partono dalle quote, come prima. In `predictions.csv` ci sono anche `ens_*` (ensemble) e `mr_*` (rating di mercato).
 
 ## Diagnosi econometrica (ottobre 2026)
 
@@ -541,7 +546,7 @@ Un modello che si ritocca guardando i risultati finisce per adattarsi al caso. O
 | Forze delle squadre | a ogni aggiornamento | ristima Dixon-Coles ed Elo con le partite nuove | solo dati passati |
 | Prove in corso (`decisioni.py`) | a ogni aggiornamento | rilancia la verifica di `tiri-v1`; a 1.000 partite decide | adotta solo se la log-loss migliora di almeno 0,0005 con l'IC 95% tutto sotto zero; se adottata, `predict_all` usa i tiri come xG |
 | Costo dei bookmaker (`costo-trimestrale.yml`) | 2 gennaio, aprile, luglio, ottobre | partite di Serie A e Premier degli ultimi 90 giorni, prezzi storici gratuiti di Pinnacle e dei bookmaker italiani | `outputs/costo_bookmaker.json` → scheda Strategia (classifica e conti consigliati) |
-| Ricalibrazione di stagione (`ricalibrazione.py`, `ricalibrazione.yml`) | 15 luglio | nuovi ξ, penalità, K, regressione Elo e peso dell'ensemble sulle 3 stagioni prima dell'ultima conclusa | adotta solo se migliorano la log-loss dell'ultima stagione conclusa di almeno 0,0005 |
+| Ricalibrazione di stagione (`ricalibrazione.py`, `ricalibrazione.yml`) | 15 luglio | nuovi ξ, penalità, K, regressione Elo e peso dell'ensemble sulle 3 stagioni prima dell'ultima conclusa (`ricalibrazione-S`); poi, a parte, ξ, penalità e peso del rating di mercato (`ricalibrazione-mercato-S`, dal 9/12/2026) | ognuna adotta solo se migliora la log-loss dell'ultima stagione conclusa di almeno 0,0005 |
 
 Cosa non fa da solo: cercare fonti di informazione nuove. Ogni dato nuovo va provato a mano con una regola nuova, come `meteo-v1`.
 

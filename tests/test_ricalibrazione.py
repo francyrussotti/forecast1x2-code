@@ -42,3 +42,33 @@ def test_adopts_only_with_the_gain_and_records_once(tmp_path, monkeypatch):
     h = json.loads(hp.read_text())
     assert out["verdict"] == "ADOTTARE" and h["xi"] == 0.003 and h["w"] == 0.0 and h["recalibrated"] == "ricalibrazione-2627"
     assert set(decisioni.load(tmp_path / "d.json")) == {"ricalibrazione-2526", "ricalibrazione-2627"}
+
+
+def test_market_rating_rule_adopts_only_with_the_gain_and_records_once(tmp_path, monkeypatch):
+    hp = tmp_path / "hyper.json"
+    hp.write_text(json.dumps({"xi": 0.002, "l2": 0.25, "elo_k": 15, "elo_regress": 0.1, "ensemble_a": 0.6,
+                              "mercato": {"rule": "mercato-v2", "xi": 0.03, "l2": 0.003, "a": 0.1}}))
+    monkeypatch.setattr(rc, "HYPER_PATH", hp)
+    monkeypatch.setattr(decisioni, "FILE", tmp_path / "d.json")
+    new = {"xi": 0.045, "l2": 0.0003, "a": 0.1}
+    monkeypatch.setattr(rc, "calibrate_mercato", lambda m, seasons, h: new)
+    losses = {0.03: 0.9780, 0.045: 0.9777}   # 0.0003 better: below the threshold, kept
+    monkeypatch.setattr(rc, "holdout_mercato", lambda m, s, h, mc: (losses[mc["xi"]], 1752))
+    out = rc.run_mercato(pd.DataFrame(), "2526", ["2223", "2324", "2425"])
+    assert out["verdict"] == "SCARTARE" and json.loads(hp.read_text())["mercato"]["xi"] == 0.03
+    assert rc.run_mercato(pd.DataFrame(), "2526", ["2223", "2324", "2425"])["verdict"] == "già decisa"
+    losses[0.045] = 0.9770
+    out = rc.run_mercato(pd.DataFrame(), "2627", ["2324", "2425", "2526"])
+    h = json.loads(hp.read_text())
+    assert out["verdict"] == "ADOTTARE" and h["mercato"]["l2"] == 0.0003 and h["mercato"]["rule"] == "mercato-v2"
+    assert h["mercato"]["recalibrated"] == "ricalibrazione-mercato-2627" and h["xi"] == 0.002
+    assert set(decisioni.load(tmp_path / "d.json")) == {"ricalibrazione-mercato-2526", "ricalibrazione-mercato-2627"}
+
+
+def test_market_rating_rule_skipped_without_market_ratings(tmp_path, monkeypatch):
+    hp = tmp_path / "hyper.json"
+    hp.write_text(json.dumps({"xi": 0.002}))
+    monkeypatch.setattr(rc, "HYPER_PATH", hp)
+    monkeypatch.setattr(decisioni, "FILE", tmp_path / "d.json")
+    assert rc.run_mercato(pd.DataFrame(), "2526", ["2223"])["verdict"].startswith("saltata")
+    assert not (tmp_path / "d.json").exists()

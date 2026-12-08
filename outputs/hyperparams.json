@@ -530,9 +530,10 @@
   ],
   "mercato": {
     "rule": "mercato-v2",
-    "xi": 0.03,
-    "l2": 0.003,
+    "xi": 0.045,
+    "l2": 0.0003,
     "a": 0.1,
-    "adopted": "2026-12-08"
+    "adopted": "2026-12-08",
+    "recalibrated": "ricalibrazione-mercato-2526"
   }
 }

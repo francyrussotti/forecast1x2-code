@@ -100,3 +100,23 @@ class Fitter:
 def blend(ensemble, mr, a: float) -> np.ndarray:
     """Final forecast: a x (Dixon-Coles + Elo ensemble) + (1 - a) x market ratings."""
     return a * np.asarray(ensemble) + (1 - a) * np.asarray(mr)
+
+
+def walk_forward(matches: pd.DataFrame, seasons, xi: float, l2: float, leagues=None) -> pd.DataFrame:
+    """Market-rating forecast of every top-flight match of `seasons`, one calendar week at a time, each fitted only
+    on matches before that week's Monday (as evaluation.walk_forward). Columns: league, date, home, away, mr_1/X/2."""
+    from .data import LEAGUES, league_history
+    from .evaluation import week_start
+    rows = []
+    for div in leagues or LEAGUES:
+        hist = league_history(matches, div)
+        fit = Fitter(hist)
+        top = hist[(hist.tier == 1) & hist.season.isin(list(seasons))].copy()
+        top["week_start"] = week_start(top.date)
+        for wk, games in top.groupby("week_start"):
+            fit.fit(wk, xi, l2)
+            for g in games.itertuples():
+                p = fit.predict(g.home, g.away)
+                rows.append({"league": div, "date": g.date, "home": g.home, "away": g.away,
+                             "mr_1": p[0], "mr_X": p[1], "mr_2": p[2]})
+    return pd.DataFrame(rows, columns=["league", "date", "home", "away", "mr_1", "mr_X", "mr_2"])
